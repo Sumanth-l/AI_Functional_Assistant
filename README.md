@@ -69,7 +69,7 @@ The initial migration is included in `backend/migrations/versions`.
 ## Authentication API
 
 - `POST /api/auth/register` with `{ "full_name": "Alex Morgan", "email": "alex@example.com", "password": "Password123!" }`; returns `201` and a public profile.
-- `POST /api/auth/login` with `{ "email": "alex@example.com", "password": "Password123!" }`; returns `200`, a 15-minute access token, and public profile.
+- `POST /api/auth/login` with `{ "email": "alex@example.com", "password": "Password123!" }`; returns `200`, a 12-hour access token by default, and public profile.
 - `GET /api/auth/me` requires `Authorization: Bearer <access-token>` and returns the logged-in profile.
 - `POST /api/auth/logout` requires the same bearer token, revokes it, and returns `200`.
 
@@ -90,7 +90,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:5000/api/auth/logout -Heade
 
 ## Frontend authentication behavior
 
-The registration and login pages use the shared Axios client. After login, the protected dashboard displays the account name and email. On refresh, the auth context checks the saved token against `/api/auth/me`; missing, expired, invalid, or revoked tokens send the visitor to login. Sign out revokes the token on the server and clears browser state.
+The registration and login pages use the shared Axios client. After login, the protected dashboard displays the account name and email. On refresh, the auth context checks the saved token against `/api/auth/me`; missing, expired, invalid, or revoked tokens send the visitor to login. The default JWT lifetime is 12 hours and can be changed with `JWT_ACCESS_TOKEN_MINUTES`. Only explicit application JWT failures clear the saved token; GitHub authorization errors and temporary API failures do not sign the user out. Temporary failures during session restoration show a retry action.
 
 For this development-stage app, the short-lived access token is stored in `sessionStorage`, so it is scoped to the browser tab session. Browser storage is still readable by JavaScript and is vulnerable if the app has an XSS flaw; it is not fully secure. A production deployment should move authentication to Secure, HttpOnly, SameSite cookies (with CSRF protections) or a backend-for-frontend design.
 
@@ -135,7 +135,7 @@ The `projects` table references its creator in `users`; `project_members` joins 
 
 ## GitHub repository integration
 
-The GitHub page uses a GitHub App user authorization flow. Create a GitHub App in **Settings → Developer settings → GitHub Apps**. Set the callback URL to `http://127.0.0.1:5000/api/github/callback` for local development (use the public HTTPS API callback in production), and grant **Contents: Read-only** and **Metadata: Read-only** repository permissions. Install the app on the accounts/organizations and repositories the user should be able to browse. The app's authorization callback uses a one-time, expiring state value tied to the signed-in application account.
+The GitHub page uses the configured GitHub App connection to list repositories and verify access. Repository selection saves repository metadata to PostgreSQL for the signed-in application user; an internal project is optional. It does not download repository source code. The app's authorization callback uses a one-time, expiring state value tied to the signed-in application account. Repository listing and verification use GitHub repository metadata permissions.
 
 Add these values to `backend/.env`:
 
@@ -153,7 +153,24 @@ Generate the encryption key in the backend virtual environment and keep it priva
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-For expiring user tokens, the backend stores and refreshes the refresh token when GitHub supplies one. Repository imports require project administrator access. The importer saves UTF-8 source files and their relative paths in the database, skips binary files and common dependency/build directories, and enforces archive, file count, file size, and total source size limits. It never runs repository code. Adjust `GITHUB_MAX_REPOSITORY_SIZE_KB`, `GITHUB_MAX_ARCHIVE_BYTES`, `GITHUB_MAX_IMPORT_BYTES`, `GITHUB_MAX_IMPORT_FILES`, and `GITHUB_MAX_SOURCE_FILE_BYTES` in `backend/.env` if needed. Imported file contents are available only through backend storage; GitHub tokens are never returned to the frontend.
+For expiring user tokens, the backend stores and refreshes the refresh token when GitHub supplies one. Connecting a repository requires a connected GitHub account. GitHub credentials remain on the backend and are never returned to the frontend.
+
+The frontend keeps the repository browser on `/integrations/github`. Select a listed repository or paste a URL such as `https://github.com/owner/repository`, then click **Connect Repository**. No internal project is required. The backend verifies access through the GitHub App API, reads repository metadata and the default branch's latest commit SHA, and stores it in PostgreSQL for the authenticated user.
+
+The authenticated endpoint `POST /api/github/repositories/associate` accepts either the listed repository's `owner` and `repository`, or a `repository_url`. An optional `project_id` can retain compatibility with project association, but the frontend does not require or send one. It returns repository ID, name, owner, full name, URL, description, default branch, visibility, and latest commit SHA. Metadata is stored in the existing `repository_imports` table with `connected_by_user_id`; a partial unique index prevents duplicate user-owned repository rows. `GET /api/github/repositories/metadata` returns the current user's saved rows. No repository files are fetched. Example manual URL request:
+
+```powershell
+$body = @{ repository_url = 'https://github.com/octocat/Hello-World' } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:5000/api/github/repositories/associate -ContentType 'application/json' -Headers $headers -Body $body
+```
+
+The URL must use `github.com` and contain exactly an owner and repository name. Private repositories are accepted when the connected GitHub account can access them; inaccessible repositories return a not-found/access message, missing permissions return `403`, rate limits return `429` with a retry hint, and invalid URLs return `400`. The old `POST /api/github/repositories/import` endpoint returns `410 Gone` and does not download source code.
+
+### Test repository selection
+
+1. Sign in and open **GitHub** from the sidebar.
+2. Select a repository card or paste its URL, then click **Connect Repository**. Confirm the success message and metadata card show owner/name, ID, default branch, visibility, and latest commit SHA. Refresh the page and confirm the saved repository is still displayed.
+3. In the URL field, enter `https://github.com/octocat/Hello-World` and connect it. Try `https://github.com/owner` or a repository your GitHub account cannot access to see validation and access errors. Reconnect the same repository and confirm it remains a single metadata row for your account.
 
 ### View backend logs
 

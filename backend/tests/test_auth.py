@@ -1,3 +1,7 @@
+from datetime import timedelta
+
+from flask_jwt_extended import decode_token
+
 from app.extensions import db
 from app.models import User
 
@@ -45,12 +49,15 @@ def test_registration_rejects_missing_invalid_and_weak_fields(client):
     assert User.query.count() == 0
 
 
-def test_login_returns_token_and_rejects_bad_credentials(client):
+def test_login_returns_twelve_hour_token_and_rejects_bad_credentials(client, app):
     register(client)
     response = login(client)
     assert response.status_code == 200
     assert response.json["access_token"]
     assert response.json["user"]["full_name"] == "Alex Morgan"
+    with app.app_context():
+        claims = decode_token(response.json["access_token"])
+        assert claims["exp"] - claims["iat"] == int(timedelta(hours=12).total_seconds())
     assert login(client, password="WrongPassword1!").status_code == 401
 
 
@@ -58,6 +65,7 @@ def test_profile_requires_token_and_returns_basic_user(client):
     assert client.get("/api/auth/me").status_code == 401
     invalid_token = client.get("/api/auth/me", headers={"Authorization": "Bearer not-a-valid-token"})
     assert invalid_token.status_code == 401
+    assert invalid_token.json["code"] == "invalid_access_token"
     register(client)
     token = login(client).json["access_token"]
     response = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
@@ -72,6 +80,7 @@ def test_logout_revokes_token(client):
     assert client.post("/api/auth/logout", headers=headers).status_code == 200
     response = client.get("/api/auth/me", headers=headers)
     assert response.status_code == 401
+    assert response.json["code"] == "access_token_revoked"
 
 
 def test_login_requires_json_credentials(client):

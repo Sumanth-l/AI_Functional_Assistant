@@ -79,10 +79,10 @@ def current_user():
         user_id = int(get_jwt_identity())
         user = db.session.get(User, user_id)
         if user is None or not user.is_active:
-            return jsonify(status="error", message="The authenticated user is no longer available."), 401
+            return jsonify(status="error", code="account_unavailable", message="The authenticated user is no longer available."), 401
         return jsonify(status="success", user=user.to_public_dict()), 200
     except (TypeError, ValueError):
-        return jsonify(status="error", message="The access token is invalid."), 401
+        return jsonify(status="error", code="invalid_access_token", message="The access token is invalid."), 401
     except SQLAlchemyError as error:
         return _database_error(error)
 

@@ -1,5 +1,6 @@
 from datetime import timedelta
-from urllib.parse import urlencode
+import re
+from urllib.parse import urlencode, urlsplit
 
 from flask import Blueprint, current_app, jsonify, redirect, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
@@ -11,17 +12,45 @@ from ..services.github_service import (
     GitHubClient,
     GitHubConfigurationError,
     GitHubServiceError,
-    apply_repository_import,
     consume_oauth_state,
     create_oauth_state,
     exchange_oauth_code,
-    extract_text_files,
     github_oauth_is_configured,
     make_authorization_url,
     save_connection,
+    validate_repository_access,
 )
 
 github_blueprint = Blueprint("github", __name__)
+GITHUB_REPOSITORY_PART = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+
+
+def _parse_github_repository_url(value):
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > 2048:
+        return None
+    try:
+        parsed = urlsplit(value.strip())
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname not in {"github.com", "www.github.com"}
+            or parsed.username
+            or parsed.password
+            or parsed.port not in (None, 443)
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+    except ValueError:
+        return None
+    parts = parsed.path.strip("/").split("/")
+    if len(parts) != 2:
+        return None
+    owner, repository = parts
+    if repository.lower().endswith(".git"):
+        repository = repository[:-4]
+    if not GITHUB_REPOSITORY_PART.fullmatch(owner) or not GITHUB_REPOSITORY_PART.fullmatch(repository):
+        return None
+    return owner, repository
 
 
 def _actor():
@@ -164,6 +193,13 @@ def github_status():
             repository_count=repository_count,
         ), 200
     except GitHubServiceError as error:
+        cause = error.__cause__
+        current_app.logger.warning(
+            "GitHub status request failed status=%s cause_type=%s detail=%s",
+            error.status_code,
+            type(cause).__name__ if cause else "none",
+            error.message,
+        )
         if error.status_code == 401:
             return jsonify(status="success", connected=False, reauthorization_required=True, account={"login": connection.github_login}, repository_count=0), 200
         return _github_error(error)
@@ -227,9 +263,9 @@ def list_github_branches(owner, repo):
         return _github_error(error)
 
 
-@github_blueprint.post("/repositories/import")
+@github_blueprint.post("/repositories/associate")
 @jwt_required()
-def import_github_repository():
+def associate_github_repository():
     actor = _actor()
     if not actor:
         return jsonify(status="error", message="The authenticated user is no longer available."), 401
@@ -238,75 +274,107 @@ def import_github_repository():
         return jsonify(status="error", message="A JSON request body is required."), 400
     owner = body.get("owner")
     name = body.get("repository")
-    branch_name = body.get("branch")
+    repository_url = body.get("repository_url")
     project_id = body.get("project_id")
-    if not isinstance(owner, str) or not owner.strip() or not isinstance(name, str) or not name.strip():
-        return jsonify(status="error", message="Repository owner and name are required."), 400
-    if not isinstance(branch_name, str) or not branch_name.strip() or len(branch_name) > 512:
-        return jsonify(status="error", message="A valid branch name is required."), 400
-    if isinstance(project_id, bool) or not isinstance(project_id, int) or project_id < 1:
-        return jsonify(status="error", message="A valid internal project_id is required."), 400
+    if project_id is not None and (isinstance(project_id, bool) or not isinstance(project_id, int) or project_id < 1):
+        return jsonify(status="error", message="project_id must be a positive integer when provided."), 400
+    if repository_url is not None:
+        parsed_repository = _parse_github_repository_url(repository_url)
+        if not parsed_repository:
+            return jsonify(status="error", message="Enter a valid GitHub repository URL, such as https://github.com/owner/repository."), 400
+        parsed_owner, parsed_name = parsed_repository
+        if (owner is not None and not isinstance(owner, str)) or (name is not None and not isinstance(name, str)):
+            return jsonify(status="error", message="Repository owner or name is invalid."), 400
+        if owner and name and (owner.casefold() != parsed_owner.casefold() or name.casefold() != parsed_name.casefold()):
+            return jsonify(status="error", message="The repository URL does not match the selected repository."), 400
+        owner, name = parsed_owner, parsed_name
+    elif not isinstance(owner, str) or not isinstance(name, str) or not owner.strip() or not name.strip():
+        return jsonify(status="error", message="Select a repository or enter its GitHub URL."), 400
+    else:
+        owner, name = owner.strip(), name.strip()
+        if not GITHUB_REPOSITORY_PART.fullmatch(owner) or not GITHUB_REPOSITORY_PART.fullmatch(name.removesuffix(".git")):
+            return jsonify(status="error", message="Repository owner or name is invalid."), 400
+        name = name.removesuffix(".git")
 
     try:
-        membership = ProjectMember.query.filter_by(project_id=project_id, user_id=actor.id).first()
-        if not membership:
-            return jsonify(status="error", message="Project not found or not accessible."), 404
-        if membership.role != "admin":
-            return jsonify(status="error", message="Project administrator permission is required to import a repository."), 403
-        connection = GitHubConnection.query.filter_by(user_id=actor.id, status="connected").first()
-        if not connection:
-            return jsonify(status="error", message="Connect or renew your GitHub account before importing."), 409
-        project = db.session.get(Project, project_id)
-        client = GitHubClient(connection)
-        repository = client.repository(owner.strip(), name.strip())
-        if not repository.get("id") or not repository.get("default_branch"):
-            return jsonify(status="error", message="GitHub returned incomplete repository metadata."), 502
-        if repository.get("size", 0) > current_app.config["GITHUB_MAX_REPOSITORY_SIZE_KB"]:
-            return jsonify(status="error", message="Repository exceeds the configured size limit."), 413
-        selected_branch = client.branch(owner.strip(), name.strip(), branch_name.strip())
-
-        imported = project.repository_import
-        if imported is None:
-            imported = RepositoryImport(
-                project_id=project.id,
-                github_owner=repository["owner"],
-                repository_name=repository["name"],
-                github_repository_id=repository["id"],
-                repository_url=repository["html_url"],
-                selected_branch=selected_branch["name"],
-                default_branch=repository["default_branch"],
-                visibility=repository["visibility"],
-                import_status="processing",
-            )
-            db.session.add(imported)
-        else:
-            imported.github_owner = repository["owner"]
-            imported.repository_name = repository["name"]
-            imported.github_repository_id = repository["id"]
-            imported.repository_url = repository["html_url"]
-            imported.selected_branch = selected_branch["name"]
-            imported.default_branch = repository["default_branch"]
-            imported.visibility = repository["visibility"]
-            imported.import_status = "processing"
-            imported.error_message = None
+        project = None
+        if project_id is not None:
+            membership = ProjectMember.query.filter_by(project_id=project_id, user_id=actor.id).first()
+            if not membership:
+                return jsonify(status="error", message="Project not found or not accessible."), 404
+            if membership.role != "admin":
+                return jsonify(status="error", message="Project administrator permission is required to connect a repository."), 403
+            project = db.session.get(Project, project_id)
+        connection, error = _connection_for(actor)
+        if error:
+            return error
+        repository = validate_repository_access(GitHubClient(connection), owner, name)
+        existing = RepositoryImport.query.filter_by(
+            connected_by_user_id=actor.id,
+            github_repository_id=repository["id"],
+        ).with_for_update().first()
+        if existing is None and project is not None:
+            existing = RepositoryImport.query.filter_by(project_id=project.id).with_for_update().first()
+        already_connected = bool(existing and existing.github_repository_id == repository["id"])
+        if existing is None:
+            existing = RepositoryImport(project_id=project.id if project else None)
+            db.session.add(existing)
+        elif project is not None and existing.project_id is None:
+            existing.project_id = project.id
+        existing.connected_by_user_id = actor.id
+        existing.github_owner = repository["owner"]
+        existing.repository_name = repository["name"]
+        existing.github_repository_id = repository["id"]
+        existing.repository_url = repository["html_url"]
+        existing.description = repository["description"]
+        existing.selected_branch = repository["default_branch"]
+        existing.default_branch = repository["default_branch"]
+        existing.latest_commit_sha = repository["latest_commit_sha"]
+        existing.visibility = repository["visibility"]
+        existing.import_status = "connected"
+        existing.error_message = None
+        if project:
+            project.repository_url = repository["html_url"]
         db.session.commit()
-
-        archive_bytes = client.download_archive(owner.strip(), name.strip(), selected_branch["name"])
-        source_files, total_bytes = extract_text_files(archive_bytes)
-        imported = apply_repository_import(project, repository, selected_branch["name"], selected_branch["commit_sha"], source_files, total_bytes)
-        return jsonify(status="success", repository_import=imported.to_summary()), 200
+        current_app.logger.info(
+            "GitHub repository metadata saved app_user_id=%s project_id=%s repository=%s/%s",
+            actor.id, project.id if project else None, repository["owner"], repository["name"],
+        )
+        project_message = f" to {project.name}" if project else " to your account"
+        message = (
+            f"{repository['owner']}/{repository['name']} is already connected{project_message}. Metadata refreshed."
+            if already_connected
+            else f"{repository['owner']}/{repository['name']} validated and connected{project_message}."
+        )
+        result = {"status": "success", "repository": repository, "repository_metadata": existing.to_summary(), "message": message}
+        if project:
+            result["project"] = {"id": project.id, "name": project.name, "repository_url": project.repository_url}
+        return jsonify(result), 200
     except GitHubServiceError as error:
-        db.session.rollback()
-        imported = RepositoryImport.query.filter_by(project_id=project_id).first()
-        if imported:
-            imported.import_status = "failed"
-            imported.error_message = error.message[:500]
-            db.session.commit()
         return _github_error(error)
     except SQLAlchemyError as error:
         db.session.rollback()
-        current_app.logger.error("GitHub import database operation failed: %s", type(error).__name__)
-        return jsonify(status="error", message="Repository import storage is temporarily unavailable."), 503
+        current_app.logger.error("GitHub repository association database operation failed: %s", type(error).__name__)
+        return jsonify(status="error", message="The repository metadata could not be saved right now."), 503
+
+
+@github_blueprint.get("/repositories/metadata")
+@jwt_required()
+def list_connected_repository_metadata():
+    actor = _actor()
+    if not actor:
+        return jsonify(status="error", message="The authenticated user is no longer available."), 401
+    repositories = RepositoryImport.query.filter_by(connected_by_user_id=actor.id).order_by(RepositoryImport.updated_at.desc()).all()
+    return jsonify(status="success", repositories=[repository.to_summary() for repository in repositories]), 200
+
+
+@github_blueprint.post("/repositories/import")
+@jwt_required()
+def import_github_repository_disabled():
+    return jsonify(
+        status="error",
+        message="Repository source downloads are disabled. Use /api/github/repositories/associate to connect a repository URL to a project.",
+    ), 410
 
 
 @github_blueprint.delete("/disconnect")
@@ -321,7 +389,7 @@ def disconnect_github():
             db.session.delete(connection)
         GitHubOAuthState.query.filter_by(user_id=actor.id).delete(synchronize_session=False)
         db.session.commit()
-        return jsonify(status="success", message="GitHub account disconnected. Existing project imports were kept."), 200
+        return jsonify(status="success", message="GitHub account disconnected. Saved repository metadata was kept."), 200
     except SQLAlchemyError as error:
         db.session.rollback()
         current_app.logger.error("Could not disconnect GitHub account: %s", type(error).__name__)

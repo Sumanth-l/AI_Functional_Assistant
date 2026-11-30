@@ -46,6 +46,18 @@ def create_app(config_object=Config):
         handler.ai_assistant_log_path = str(log_path)
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         app.logger.addHandler(handler)
+    console_handler = next(
+        (
+            item for item in app.logger.handlers
+            if isinstance(item, logging.StreamHandler) and not isinstance(item, logging.FileHandler)
+        ),
+        None,
+    )
+    if console_handler is None:
+        console_handler = logging.StreamHandler()
+        app.logger.addHandler(console_handler)
+    console_handler.ai_assistant_console = True
+    console_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     app.logger.setLevel(logging.INFO)
 
     werkzeug_logger = logging.getLogger("werkzeug")
@@ -53,6 +65,8 @@ def create_app(config_object=Config):
         werkzeug_logger.addFilter(RedactGitHubOAuthQueryFilter())
     if not any(getattr(item, "ai_assistant_log_path", None) == str(log_path) for item in werkzeug_logger.handlers):
         werkzeug_logger.addHandler(handler)
+    if not any(getattr(item, "ai_assistant_console", False) for item in werkzeug_logger.handlers):
+        werkzeug_logger.addHandler(console_handler)
     werkzeug_logger.setLevel(logging.INFO)
     # Ephemeral local-only values let a fresh clone start without committing secrets.
     if not app.config.get("SECRET_KEY"):
@@ -71,23 +85,23 @@ def create_app(config_object=Config):
 
     @jwt.unauthorized_loader
     def missing_token(_reason):
-        return jsonify(status="error", message="Authentication is required."), 401
+        return jsonify(status="error", code="auth_required", message="Authentication is required."), 401
 
     @jwt.invalid_token_loader
     def invalid_token(_reason):
-        return jsonify(status="error", message="The access token is invalid."), 401
+        return jsonify(status="error", code="invalid_access_token", message="The access token is invalid."), 401
 
     @jwt.expired_token_loader
     def expired_token(_jwt_header, _jwt_payload):
-        return jsonify(status="error", message="The access token has expired."), 401
+        return jsonify(status="error", code="access_token_expired", message="The access token has expired."), 401
 
     @jwt.revoked_token_loader
     def revoked_token(_jwt_header, _jwt_payload):
-        return jsonify(status="error", message="The access token has been revoked."), 401
+        return jsonify(status="error", code="access_token_revoked", message="The access token has been revoked."), 401
 
     @jwt.token_verification_failed_loader
     def token_verification_failed(_jwt_header, _jwt_payload):
-        return jsonify(status="error", message="The access token could not be verified."), 401
+        return jsonify(status="error", code="invalid_access_token", message="The access token could not be verified."), 401
 
     app.register_blueprint(api_blueprint, url_prefix="/api")
 

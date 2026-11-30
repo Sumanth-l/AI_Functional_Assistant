@@ -1,13 +1,11 @@
-import io
 import logging
-import zipfile
 from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
 from app.extensions import db
 from app import RedactGitHubOAuthQueryFilter
-from app.models import GitHubConnection, GitHubOAuthState, Project, ProjectMember, User
-from app.services.github_service import _now, consume_oauth_state, create_oauth_state, decrypt_token, encrypt_token, extract_text_files
+from app.models import GitHubConnection, GitHubOAuthState, User
+from app.services.github_service import _now, consume_oauth_state, create_oauth_state, decrypt_token, encrypt_token
 
 
 PASSWORD = "Password123!"
@@ -107,32 +105,13 @@ def test_repository_listing_is_authenticated_and_does_not_expose_credentials(cli
     assert "secret-token" not in response.get_data(as_text=True)
 
 
-def test_import_archive_keeps_paths_and_skips_binaries_dependencies_and_traversal(app):
-    archive_data = io.BytesIO()
-    with zipfile.ZipFile(archive_data, "w") as archive:
-        archive.writestr("repo/src/main.py", "print('safe')\n")
-        archive.writestr("repo/node_modules/pkg/index.js", "dependency")
-        archive.writestr("repo/image.png", b"\x89PNG\x00binary")
-        archive.writestr("repo/../outside.txt", "outside")
-    with app.app_context():
-        files, total = extract_text_files(archive_data.getvalue())
-    assert [item["path"] for item in files] == ["src/main.py"]
-    assert files[0]["content"] == "print('safe')\n"
-    assert total == len(files[0]["content"].encode())
-
-
-def test_only_project_admin_can_import_and_project_summary_has_no_source_or_token(client):
+def test_legacy_import_endpoint_is_disabled_and_never_downloads_source(client):
     admin, admin_headers = user_and_headers(client)
-    member, member_headers = user_and_headers(client, "member@example.com")
-    project = Project(name="Secure Project", description="", created_by=admin.id)
-    db.session.add(project)
-    db.session.flush()
-    db.session.add_all([
-        ProjectMember(project_id=project.id, user_id=admin.id, role="admin"),
-        ProjectMember(project_id=project.id, user_id=member.id, role="member"),
-    ])
-    db.session.commit()
-    payload = {"project_id": project.id, "owner": "octocat", "repository": "Hello-World", "branch": "main"}
-    assert client.post("/api/github/repositories/import", json=payload, headers=member_headers).status_code == 403
-    assert client.post("/api/github/repositories/import", json=payload, headers=admin_headers).status_code == 409
+    response = client.post(
+        "/api/github/repositories/import",
+        json={"project_id": 1, "owner": "octocat", "repository": "Hello-World", "branch": "main"},
+        headers=admin_headers,
+    )
+    assert response.status_code == 410
+    assert "source downloads are disabled" in response.json["message"].lower()
 

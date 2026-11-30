@@ -35,6 +35,12 @@ class GitHubConfigurationError(Exception):
     pass
 
 
+def _github_session():
+    session = requests.Session()
+    session.trust_env = current_app.config.get("GITHUB_USE_SYSTEM_PROXY", True)
+    return session
+
+
 def _now():
     return datetime.now(timezone.utc)
 
@@ -115,17 +121,18 @@ def exchange_oauth_code(code):
     if not github_oauth_is_configured():
         raise GitHubConfigurationError("GitHub OAuth is not configured.")
     try:
-        response = requests.post(
-            GITHUB_TOKEN,
-            headers={"Accept": "application/json"},
-            data={
-                "client_id": current_app.config["GITHUB_CLIENT_ID"],
-                "client_secret": current_app.config["GITHUB_CLIENT_SECRET"],
-                "code": code,
-                "redirect_uri": current_app.config["GITHUB_CALLBACK_URL"],
-            },
-            timeout=(5, 20),
-        )
+        with _github_session() as session:
+            response = session.post(
+                GITHUB_TOKEN,
+                headers={"Accept": "application/json"},
+                data={
+                    "client_id": current_app.config["GITHUB_CLIENT_ID"],
+                    "client_secret": current_app.config["GITHUB_CLIENT_SECRET"],
+                    "code": code,
+                    "redirect_uri": current_app.config["GITHUB_CALLBACK_URL"],
+                },
+                timeout=(5, 20),
+            )
     except requests.RequestException as error:
         raise GitHubServiceError("Could not contact GitHub to complete authorization.", 502) from error
     if response.status_code != 200:
@@ -193,17 +200,18 @@ class GitHubClient:
         if not github_oauth_is_configured():
             raise GitHubServiceError("GitHub authorization expired. Reconnect your GitHub account.", 401)
         try:
-            response = requests.post(
-                GITHUB_TOKEN,
-                headers={"Accept": "application/json"},
-                data={
-                    "client_id": current_app.config["GITHUB_CLIENT_ID"],
-                    "client_secret": current_app.config["GITHUB_CLIENT_SECRET"],
-                    "grant_type": "refresh_token",
-                    "refresh_token": refresh_token,
-                },
-                timeout=(5, 20),
-            )
+            with _github_session() as session:
+                response = session.post(
+                    GITHUB_TOKEN,
+                    headers={"Accept": "application/json"},
+                    data={
+                        "client_id": current_app.config["GITHUB_CLIENT_ID"],
+                        "client_secret": current_app.config["GITHUB_CLIENT_SECRET"],
+                        "grant_type": "refresh_token",
+                        "refresh_token": refresh_token,
+                    },
+                    timeout=(5, 20),
+                )
         except requests.RequestException as error:
             raise GitHubServiceError("Could not refresh GitHub authorization.", 503) from error
         if response.status_code != 200:
@@ -237,13 +245,14 @@ class GitHubClient:
 
     def request_json(self, method, path, *, params=None):
         try:
-            response = requests.request(
-                method,
-                f"{GITHUB_API}{path}",
-                headers=self.headers,
-                params=params,
-                timeout=(5, 30),
-            )
+            with _github_session() as session:
+                response = session.request(
+                    method,
+                    f"{GITHUB_API}{path}",
+                    headers=self.headers,
+                    params=params,
+                    timeout=(5, 30),
+                )
         except requests.Timeout as error:
             raise GitHubServiceError("GitHub did not respond in time. Please retry.", 504) from error
         except requests.RequestException as error:
@@ -266,15 +275,16 @@ class GitHubClient:
     @staticmethod
     def _profile_with_token(token):
         try:
-            response = requests.get(
-                f"{GITHUB_API}/user",
-                headers={
-                    "Accept": "application/vnd.github+json",
-                    "Authorization": f"Bearer {token}",
-                    "X-GitHub-Api-Version": current_app.config["GITHUB_API_VERSION"],
-                },
-                timeout=(5, 30),
-            )
+            with _github_session() as session:
+                response = session.get(
+                    f"{GITHUB_API}/user",
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "Authorization": f"Bearer {token}",
+                        "X-GitHub-Api-Version": current_app.config["GITHUB_API_VERSION"],
+                    },
+                    timeout=(5, 30),
+                )
         except requests.RequestException as error:
             raise GitHubServiceError("Could not retrieve the GitHub account profile.", 503) from error
         if not response.ok:
@@ -357,15 +367,20 @@ class GitHubClient:
             f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/branches/{quote(branch_name, safe='')}",
         )
         return {"name": data.get("name"), "commit_sha": (data.get("commit") or {}).get("sha")}
-
     def download_archive(self, owner, name, branch_name):
         path = f"{GITHUB_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/zipball/{quote(branch_name, safe='')}"
         archive_limit = current_app.config["GITHUB_MAX_ARCHIVE_BYTES"]
+        session = None
         try:
-            response = requests.get(path, headers=self.headers, stream=True, timeout=(5, 90), allow_redirects=True)
+            session = _github_session()
+            response = session.get(path, headers=self.headers, stream=True, timeout=(5, 90), allow_redirects=True)
         except requests.Timeout as error:
+            if session:
+                session.close()
             raise GitHubServiceError("GitHub repository download timed out.", 504) from error
         except requests.RequestException as error:
+            if session:
+                session.close()
             raise GitHubServiceError("Could not download the repository from GitHub.", 503) from error
         if not response.ok:
             raise _response_error(response)
@@ -384,7 +399,22 @@ class GitHubClient:
                 chunks.append(chunk)
         finally:
             response.close()
+            session.close()
         return b"".join(chunks)
+
+
+def validate_repository_access(client, owner, name):
+    """Verify repository visibility to this GitHub App user and load metadata only."""
+    repository = client.repository(owner, name)
+    required_fields = ("id", "name", "owner", "full_name", "html_url", "default_branch")
+    if any(not repository.get(field) for field in required_fields):
+        raise GitHubServiceError("GitHub did not return all required repository metadata.", 502)
+    branch = client.branch(repository["owner"], repository["name"], repository["default_branch"])
+    latest_commit_sha = branch.get("commit_sha")
+    if not latest_commit_sha:
+        raise GitHubServiceError("The repository default branch has no commit to validate yet.", 422)
+    repository["latest_commit_sha"] = latest_commit_sha
+    return repository
 
 
 def extract_text_files(archive_bytes):

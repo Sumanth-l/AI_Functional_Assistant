@@ -1,30 +1,43 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { getCurrentUser, loginUser, logoutUser } from '../services/authService.js';
 import { clearAccessToken, getAccessToken, saveAccessToken } from '../services/tokenStorage.js';
+import { isAuthenticationFailure } from '../services/api.js';
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [restoreError, setRestoreError] = useState('');
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
 
   const clearSession = useCallback(() => {
     clearAccessToken();
     setUser(null);
+    setRestoreError('');
   }, []);
 
   useEffect(() => {
     let active = true;
     const restoreSession = async () => {
       if (!getAccessToken()) {
-        if (active) setLoading(false);
+        if (active) {
+          setUser(null);
+          setRestoreError('');
+          setLoading(false);
+        }
         return;
       }
       try {
         const profile = await getCurrentUser();
-        if (active) setUser(profile);
-      } catch {
-        clearSession();
+        if (active) {
+          setUser(profile);
+          setRestoreError('');
+        }
+      } catch (error) {
+        if (!active) return;
+        if (isAuthenticationFailure(error)) clearSession();
+        else setRestoreError('Your saved session could not be checked because the API is temporarily unavailable. Retry to continue without signing in again.');
       } finally {
         if (active) setLoading(false);
       }
@@ -36,7 +49,9 @@ export function AuthProvider({ children }) {
       active = false;
       window.removeEventListener('auth:unauthorized', handleUnauthorized);
     };
-  }, [clearSession]);
+  }, [clearSession, restoreAttempt]);
+
+  const retrySessionRestore = useCallback(() => setRestoreAttempt((attempt) => attempt + 1), []);
 
   const login = useCallback(async (credentials) => {
     const result = await loginUser(credentials);
@@ -55,7 +70,7 @@ export function AuthProvider({ children }) {
     }
   }, [clearSession]);
 
-  const value = useMemo(() => ({ user, loading, login, logout }), [user, loading, login, logout]);
+  const value = useMemo(() => ({ user, loading, restoreError, retrySessionRestore, login, logout }), [user, loading, restoreError, retrySessionRestore, login, logout]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

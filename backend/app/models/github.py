@@ -42,19 +42,30 @@ class RepositoryImport(db.Model):
     __tablename__ = "repository_imports"
     __table_args__ = (
         db.CheckConstraint(
-            "import_status IN ('pending', 'processing', 'completed', 'failed')",
+            "import_status IN ('pending', 'processing', 'completed', 'failed', 'connected')",
             name="ck_repository_imports_status",
+        ),
+        db.Index(
+            "uq_repository_imports_user_repo_unassigned",
+            "connected_by_user_id",
+            "github_repository_id",
+            unique=True,
+            postgresql_where=db.text("project_id IS NULL AND connected_by_user_id IS NOT NULL"),
+            sqlite_where=db.text("project_id IS NULL AND connected_by_user_id IS NOT NULL"),
         ),
     )
 
     id = db.Column(db.Integer, primary_key=True)
-    project_id = db.Column(db.Integer, db.ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, unique=True)
+    project_id = db.Column(db.Integer, db.ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, unique=True)
+    connected_by_user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     github_owner = db.Column(db.String(255), nullable=False)
     repository_name = db.Column(db.String(255), nullable=False)
     github_repository_id = db.Column(db.BigInteger, nullable=False)
     repository_url = db.Column(db.String(2048), nullable=False)
+    description = db.Column(db.Text, nullable=True)
     selected_branch = db.Column(db.String(512), nullable=False)
     default_branch = db.Column(db.String(512), nullable=False)
+    latest_commit_sha = db.Column(db.String(64), nullable=True)
     visibility = db.Column(db.String(16), nullable=False)
     import_status = db.Column(db.String(16), nullable=False, default="pending")
     last_imported_commit_sha = db.Column(db.String(64), nullable=True)
@@ -66,6 +77,7 @@ class RepositoryImport(db.Model):
     updated_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
     project = db.relationship("Project", back_populates="repository_import")
+    connected_by_user = db.relationship("User", foreign_keys=[connected_by_user_id])
     files = db.relationship(
         "ImportedRepositoryFile",
         back_populates="repository_import",
@@ -76,13 +88,19 @@ class RepositoryImport(db.Model):
     def to_summary(self):
         return {
             "id": self.id,
+            "project_id": self.project_id,
             "owner": self.github_owner,
             "repository_name": self.repository_name,
             "repository_id": self.github_repository_id,
             "repository_url": self.repository_url,
+            "full_name": f"{self.github_owner}/{self.repository_name}",
+            "description": self.description,
             "selected_branch": self.selected_branch,
             "default_branch": self.default_branch,
+            "latest_commit_sha": self.latest_commit_sha or self.last_imported_commit_sha,
             "visibility": self.visibility,
+            "connected_by_user_id": self.connected_by_user_id,
+            "repository_status": self.import_status,
             "import_status": self.import_status,
             "last_imported_commit_sha": self.last_imported_commit_sha,
             "last_imported_at": self.last_imported_at.isoformat() if self.last_imported_at else None,

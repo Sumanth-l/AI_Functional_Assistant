@@ -20,17 +20,12 @@ export async function getGitHubRepositories(page = 1, perPage = 30) {
   return data;
 }
 
-export async function getGitHubRepository(owner, repo) {
-  const { data } = await api.get(`/github/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
-  return data.repository;
-}
-
-export async function getGitHubBranches(owner, repo, page = 1, perPage = 100) {
-  const { data } = await api.get(`/github/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`, { params: { page, per_page: perPage } });
+export async function getConnectedRepositoryMetadata() {
+  const { data } = await api.get('/github/repositories/metadata');
   return data;
 }
 
-export async function importGitHubRepository(payload) {
-  const { data } = await api.post('/github/repositories/import', payload);
-  return data.repository_import;
+export async function associateGitHubRepository(payload) {
+  const { data } = await api.post('/github/repositories/associate', payload);
+  return data;
 }

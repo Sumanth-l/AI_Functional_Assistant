@@ -18,11 +18,12 @@ class Config:
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = {"pool_pre_ping": True}
     DEBUG = os.getenv("FLASK_DEBUG", "false").lower() in {"1", "true", "yes"}
-    JWT_ACCESS_TOKEN_EXPIRES = timedelta(minutes=15)
+    JWT_ACCESS_TOKEN_EXPIRES = timedelta(minutes=int(os.getenv("JWT_ACCESS_TOKEN_MINUTES", "720")))
     GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID")
     GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET")
     GITHUB_CALLBACK_URL = os.getenv("GITHUB_CALLBACK_URL")
     GITHUB_TOKEN_ENCRYPTION_KEY = os.getenv("GITHUB_TOKEN_ENCRYPTION_KEY")
+    GITHUB_USE_SYSTEM_PROXY = os.getenv("GITHUB_USE_SYSTEM_PROXY", "true").lower() in {"1", "true", "yes"}
     GITHUB_API_VERSION = os.getenv("GITHUB_API_VERSION", "2022-11-28")
     GITHUB_MAX_REPOSITORY_SIZE_KB = int(os.getenv("GITHUB_MAX_REPOSITORY_SIZE_KB", "102400"))
     GITHUB_MAX_ARCHIVE_BYTES = int(os.getenv("GITHUB_MAX_ARCHIVE_BYTES", str(100 * 1024 * 1024)))

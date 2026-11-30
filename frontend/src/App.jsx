@@ -1,5 +1,5 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
-import RequireAuth from './components/RequireAuth.jsx';
+import RequireAuth, { SessionRestoreFallback } from './components/RequireAuth.jsx';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import Login from './pages/Login.jsx';
@@ -11,8 +11,9 @@ import RepositoryDetails from './pages/RepositoryDetails.jsx';
 import Register from './pages/Register.jsx';
 
 function GuestOnly({ children }) {
-  const { user, loading } = useAuth();
+  const { user, loading, restoreError } = useAuth();
   if (loading) return <div className="auth-loading">Restoring your session…</div>;
+  if (restoreError) return <SessionRestoreFallback />;
   return user ? <Navigate to="/" replace /> : children;
 }
 

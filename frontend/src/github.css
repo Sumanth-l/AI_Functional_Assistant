@@ -22,6 +22,7 @@
 .github-repo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 15px; }
 .github-repo-card, .github-connect-panel, .github-import-panel, .linked-repository { border: 1px solid #e6e9ee; border-radius: 14px; background: white; }
 .github-repo-card { display: flex; flex-direction: column; min-height: 220px; padding: 17px; }
+.github-repo-card-selected { border-color: #8b80eb; box-shadow: 0 0 0 2px #8b80eb20; }
 .github-repo-owner, .github-repo-meta { color: #78818e; font-size: 11px; }
 .github-repo-card h3 { margin: 14px 0 6px; font-size: 17px; }
 .github-repo-card p, .github-detail-main p, .github-import-panel > p { color: #707b88; font-size: 13px; line-height: 1.55; }
@@ -46,6 +47,23 @@
 .github-detail-main p { margin: 5px 0 12px; }
 .github-detail-meta { justify-content: flex-start; flex-wrap: wrap; color: #727c89; font-size: 11px; }
 .github-import-panel, .linked-repository { margin-top: 18px; padding: 22px; }
+.github-associate-panel { margin-top: 22px; padding: 22px; }
+.github-associate-panel > p { color: #707b88; font-size: 13px; line-height: 1.55; }
+.github-associate-form { display: grid; gap: 10px; max-width: 650px; }
+.github-associate-form label { margin-top: 5px; color: #47515e; font-size: 12px; font-weight: 650; }
+.github-associate-form input, .github-associate-form select { width: 100%; min-height: 40px; padding: 0 12px; border: 1px solid #dce1e8; border-radius: 9px; background: #fff; color: #303846; font: inherit; font-size: 12px; }
+.github-associate-form input:focus, .github-associate-form select:focus { outline: 2px solid #9187ef55; border-color: #8377e6; }
+.github-associate-form .primary-button { justify-self: start; margin-top: 9px; }
+.github-selection-summary { color: #687482; font-size: 12px; }
+.github-metadata-card { margin-top: 16px; padding: 22px; }
+.github-metadata-card h2 { margin: 8px 0 5px; font-size: 19px; }
+.github-metadata-card > p { color: #707b88; font-size: 13px; }
+.github-metadata-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin: 17px 0; }
+.github-metadata-grid > div { display: grid; gap: 6px; min-width: 0; }
+.github-metadata-grid span { color: #828c99; font-size: 11px; }
+.github-metadata-grid strong, .github-metadata-grid code { color: #354052; font-size: 12px; overflow-wrap: anywhere; }
+.github-metadata-grid code { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.github-metadata-card > a { display: inline-flex; align-items: center; gap: 6px; color: #4d58c8; font-size: 12px; overflow-wrap: anywhere; }
 .github-import-panel > p { margin: 7px 0 20px; }
 .github-import-form { display: grid; gap: 10px; max-width: 650px; }
 .github-import-form label { margin-top: 5px; color: #47515e; font-size: 12px; font-weight: 650; }
@@ -54,6 +72,11 @@
 .github-import-form .primary-button { justify-self: start; margin-top: 10px; }
 .github-no-project, .linked-repository-empty { color: #6c7785; font-size: 13px; }
 .github-no-project a { color: #4d58c8; }
+.github-no-project-card { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-top: 12px; padding: 16px; border: 1px solid #e8e6fb; border-radius: 10px; background: #faf9ff; }
+.github-no-project-copy { display: grid; gap: 5px; }
+.github-no-project-copy strong { color: #394256; font-size: 13px; }
+.github-no-project-copy span { color: #77808d; font-size: 12px; line-height: 1.5; }
+.github-no-project-card .primary-button { flex: 0 0 auto; align-items: center; justify-content: center; text-decoration: none; }
 .import-progress { display: flex; align-items: center; gap: 9px; color: #687482; font-size: 12px; }
 .linked-repository { margin: 18px 0; }
 .linked-repository-summary { margin-top: 17px; }
@@ -64,3 +87,4 @@
 .spin { animation: github-spin 1s linear infinite; }
 @keyframes github-spin { to { transform: rotate(360deg); } }
 @media (max-width: 700px) { .github-connected-card, .github-detail-card { align-items: flex-start; flex-wrap: wrap; } .github-repo-total { text-align: left; } .github-toolbar { align-items: stretch; flex-wrap: wrap; } .github-toolbar .project-search { flex-basis: 100%; max-width: none; } .github-detail-card > .secondary-button { margin-left: 70px; } .linked-repository-heading { align-items: flex-start; flex-wrap: wrap; } }
+@media (max-width: 560px) { .github-no-project-card { align-items: stretch; flex-direction: column; } .github-no-project-card .primary-button { align-self: flex-start; } }
