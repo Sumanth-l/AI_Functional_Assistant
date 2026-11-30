@@ -13,3 +13,14 @@ instance/
 node_modules/
 dist/
 *.log
+
+# Environment secrets
+.env
+.env.*
+
+# GitHub private keys
+*.pem
+
+# Python
+venv/
+__pycache__/

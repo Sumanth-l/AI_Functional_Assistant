@@ -1,6 +1,9 @@
 import secrets
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from werkzeug.exceptions import HTTPException
 from flask_cors import CORS
 from sqlalchemy.exc import SQLAlchemyError
@@ -11,9 +14,46 @@ from .models import TokenBlocklist, User
 from .routes import api_blueprint
 
 
+class RedactGitHubOAuthQueryFilter(logging.Filter):
+    """Keep one-time OAuth codes and state values out of Werkzeug access logs."""
+
+    def filter(self, record):
+        if isinstance(record.args, tuple):
+            safe_args = list(record.args)
+            for index, value in enumerate(safe_args):
+                if isinstance(value, str) and "/api/github/callback?" in value:
+                    request_line = value
+                    method, _, rest = request_line.partition(" ")
+                    path, separator, protocol = rest.partition(" ")
+                    path = path.split("?", 1)[0]
+                    safe_args[index] = f"{method} {path}{separator}{protocol}"
+            record.args = tuple(safe_args)
+        return True
+
+
 def create_app(config_object=Config):
     app = Flask(__name__)
     app.config.from_object(config_object)
+    log_directory = Path(app.root_path).parent / "logs"
+    log_directory.mkdir(parents=True, exist_ok=True)
+    log_path = log_directory / "app.log"
+    handler = next(
+        (item for item in app.logger.handlers if getattr(item, "ai_assistant_log_path", None) == str(log_path)),
+        None,
+    )
+    if handler is None:
+        handler = RotatingFileHandler(log_path, maxBytes=2_000_000, backupCount=3, encoding="utf-8")
+        handler.ai_assistant_log_path = str(log_path)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        app.logger.addHandler(handler)
+    app.logger.setLevel(logging.INFO)
+
+    werkzeug_logger = logging.getLogger("werkzeug")
+    if not any(isinstance(item, RedactGitHubOAuthQueryFilter) for item in werkzeug_logger.filters):
+        werkzeug_logger.addFilter(RedactGitHubOAuthQueryFilter())
+    if not any(getattr(item, "ai_assistant_log_path", None) == str(log_path) for item in werkzeug_logger.handlers):
+        werkzeug_logger.addHandler(handler)
+    werkzeug_logger.setLevel(logging.INFO)
     # Ephemeral local-only values let a fresh clone start without committing secrets.
     if not app.config.get("SECRET_KEY"):
         app.config["SECRET_KEY"] = secrets.token_hex(32)
@@ -50,6 +90,12 @@ def create_app(config_object=Config):
         return jsonify(status="error", message="The access token could not be verified."), 401
 
     app.register_blueprint(api_blueprint, url_prefix="/api")
+
+    @app.after_request
+    def log_http_response(response):
+        # Log only the path; OAuth callback query parameters contain one-time credentials.
+        app.logger.info("HTTP %s %s status=%s", request.method, request.path, response.status_code)
+        return response
 
     @app.errorhandler(404)
     def not_found(_error):

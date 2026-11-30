@@ -3,6 +3,7 @@ import pytest
 from app import create_app
 from app.config import Config
 from app.extensions import db
+from cryptography.fernet import Fernet
 
 
 class TestConfig(Config):
@@ -12,6 +13,10 @@ class TestConfig(Config):
     SQLALCHEMY_DATABASE_URI = "sqlite://"
     SQLALCHEMY_ENGINE_OPTIONS = {}
     FRONTEND_ORIGIN = "http://localhost:5173"
+    GITHUB_CLIENT_ID = "test-github-client"
+    GITHUB_CLIENT_SECRET = "test-github-secret"
+    GITHUB_CALLBACK_URL = "http://localhost:5000/api/github/callback"
+    GITHUB_TOKEN_ENCRYPTION_KEY = Fernet.generate_key().decode("ascii")
 
 
 @pytest.fixture()

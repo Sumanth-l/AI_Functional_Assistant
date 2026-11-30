@@ -20,6 +20,27 @@ class User(db.Model):
     updated_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
     is_active = db.Column(db.Boolean, nullable=False, default=True)
 
+    projects_created = db.relationship("Project", back_populates="creator")
+    project_memberships = db.relationship(
+        "ProjectMember",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    github_connection = db.relationship(
+        "GitHubConnection",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        uselist=False,
+        passive_deletes=True,
+    )
+    github_oauth_states = db.relationship(
+        "GitHubOAuthState",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
     def set_password(self, password):
         self.password_hash = generate_password_hash(password)
 
