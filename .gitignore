@@ -5,7 +5,11 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.venv*/
 venv/
+instance/
+*.sqlite
+*.sqlite3
 node_modules/
 dist/
 *.log

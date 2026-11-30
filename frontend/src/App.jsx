@@ -1,11 +1,27 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
+import RequireAuth from './components/RequireAuth.jsx';
+import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import Dashboard from './pages/Dashboard.jsx';
+import Login from './pages/Login.jsx';
+import Register from './pages/Register.jsx';
+
+function GuestOnly({ children }) {
+  const { user, loading } = useAuth();
+  if (loading) return <div className="auth-loading">Restoring your session…</div>;
+  return user ? <Navigate to="/" replace /> : children;
+}
 
 export default function App() {
   return (
-    <Routes>
-      <Route path="/" element={<Dashboard />} />
-      <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+    <AuthProvider>
+      <Routes>
+        <Route path="/login" element={<GuestOnly><Login /></GuestOnly>} />
+        <Route path="/register" element={<GuestOnly><Register /></GuestOnly>} />
+        <Route element={<RequireAuth />}>
+          <Route path="/" element={<Dashboard />} />
+        </Route>
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </AuthProvider>
   );
 }
