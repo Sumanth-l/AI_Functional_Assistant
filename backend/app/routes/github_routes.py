@@ -7,7 +7,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..extensions import db
-from ..models import GitHubConnection, GitHubOAuthState, Project, ProjectMember, RepositoryImport, User
+from ..models import GitHubConnection, GitHubOAuthState, ImportedRepositoryFile, Project, ProjectMember, RepositoryImport, User
 from ..services.github_service import (
     GitHubClient,
     GitHubConfigurationError,
@@ -19,6 +19,11 @@ from ..services.github_service import (
     make_authorization_url,
     save_connection,
     validate_repository_access,
+)
+from ..services.repository_ingestion_service import (
+    ACTIVE_INGESTION_STATES,
+    repository_ingestion_snapshot,
+    start_repository_ingestion,
 )
 
 github_blueprint = Blueprint("github", __name__)
@@ -366,6 +371,128 @@ def list_connected_repository_metadata():
         return jsonify(status="error", message="The authenticated user is no longer available."), 401
     repositories = RepositoryImport.query.filter_by(connected_by_user_id=actor.id).order_by(RepositoryImport.updated_at.desc()).all()
     return jsonify(status="success", repositories=[repository.to_summary() for repository in repositories]), 200
+
+
+def _repository_for_actor(repository_id, actor, *, require_admin=False):
+    repository = db.session.get(RepositoryImport, repository_id)
+    if not repository:
+        return None, (jsonify(status="error", message="Repository not found."), 404)
+    if repository.project_id is None:
+        if repository.connected_by_user_id != actor.id:
+            return None, (jsonify(status="error", message="Repository not found."), 404)
+        return repository, None
+    membership = ProjectMember.query.filter_by(project_id=repository.project_id, user_id=actor.id).first()
+    if not membership:
+        return None, (jsonify(status="error", message="Repository not found."), 404)
+    if require_admin and membership.role != "admin":
+        return None, (jsonify(status="error", message="Project administrator permission is required to ingest repository files."), 403)
+    return repository, None
+
+
+@github_blueprint.post("/repositories/<int:repository_id>/ingest")
+@jwt_required()
+def ingest_repository(repository_id):
+    actor = _actor()
+    if not actor:
+        return jsonify(status="error", message="The authenticated user is no longer available."), 401
+    repository, error = _repository_for_actor(repository_id, actor, require_admin=True)
+    if error:
+        return error
+    connection, error = _connection_for(actor)
+    if error:
+        return error
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify(status="error", message="A JSON object is required."), 400
+    branch_name = body.get("branch_name", repository.selected_branch or repository.default_branch)
+    if not isinstance(branch_name, str) or not branch_name.strip() or len(branch_name.strip()) > 512:
+        return jsonify(status="error", message="Enter a valid branch name."), 400
+    if repository.ingestion_status in ACTIVE_INGESTION_STATES:
+        return jsonify(status="success", message="Repository ingestion is already running.", ingestion=repository_ingestion_snapshot(repository.id)), 202
+    try:
+        repository.selected_branch = branch_name.strip()
+        repository.ingestion_status = "preparing"
+        repository.ingestion_stage = "preparing_repository"
+        repository.ingestion_progress = 0
+        repository.error_message = None
+        db.session.commit()
+        start_repository_ingestion(current_app._get_current_object(), repository.id, actor.id)
+        return jsonify(
+            status="success",
+            message="Repository ingestion started.",
+            ingestion=repository_ingestion_snapshot(repository.id),
+        ), 202
+    except SQLAlchemyError as error:
+        db.session.rollback()
+        current_app.logger.error("Could not start repository ingestion repository_import_id=%s error=%s", repository_id, type(error).__name__)
+        return jsonify(status="error", message="Repository ingestion could not be started."), 503
+
+
+@github_blueprint.get("/repositories/<int:repository_id>/ingestion-status")
+@jwt_required()
+def repository_ingestion_status(repository_id):
+    actor = _actor()
+    if not actor:
+        return jsonify(status="error", message="The authenticated user is no longer available."), 401
+    repository, error = _repository_for_actor(repository_id, actor)
+    if error:
+        return error
+    return jsonify(status="success", ingestion=repository_ingestion_snapshot(repository.id)), 200
+
+
+@github_blueprint.get("/repositories/<int:repository_id>/files")
+@jwt_required()
+def list_ingested_repository_files(repository_id):
+    actor = _actor()
+    if not actor:
+        return jsonify(status="error", message="The authenticated user is no longer available."), 401
+    repository, error = _repository_for_actor(repository_id, actor)
+    if error:
+        return error
+    try:
+        page, per_page, error = _page_parameters()
+        if error:
+            return error
+        search = request.args.get("search", "").strip()
+        query = ImportedRepositoryFile.query.filter_by(
+            repository_import_id=repository.id,
+            branch_name=repository.selected_branch,
+        )
+        if repository.last_imported_commit_sha:
+            query = query.filter_by(commit_sha=repository.last_imported_commit_sha)
+        if search:
+            query = query.filter(ImportedRepositoryFile.path.ilike(f"%{search[:200]}%"))
+        total = query.count()
+        files = query.order_by(ImportedRepositoryFile.path.asc()).offset((page - 1) * per_page).limit(per_page).all()
+        return jsonify(
+            status="success",
+            files=[file.to_summary() for file in files],
+            total=total,
+            page=page,
+            per_page=per_page,
+            has_next=page * per_page < total,
+        ), 200
+    except SQLAlchemyError as error:
+        db.session.rollback()
+        current_app.logger.error("Could not list repository files repository_import_id=%s error=%s", repository_id, type(error).__name__)
+        return jsonify(status="error", message="Repository files could not be loaded."), 503
+
+
+@github_blueprint.get("/repositories/<int:repository_id>/files/<int:file_id>")
+@jwt_required()
+def get_ingested_repository_file(repository_id, file_id):
+    actor = _actor()
+    if not actor:
+        return jsonify(status="error", message="The authenticated user is no longer available."), 401
+    repository, error = _repository_for_actor(repository_id, actor)
+    if error:
+        return error
+    file = ImportedRepositoryFile.query.filter_by(id=file_id, repository_import_id=repository.id).first()
+    if not file:
+        return jsonify(status="error", message="Repository file not found."), 404
+    return jsonify(status="success", file=file.to_summary(include_content=True)), 200
 
 
 @github_blueprint.post("/repositories/import")

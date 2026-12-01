@@ -2,6 +2,7 @@ import hashlib
 import io
 import secrets
 import zipfile
+import base64
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from urllib.parse import parse_qs, quote, urlencode, urlparse
@@ -367,6 +368,26 @@ class GitHubClient:
             f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/branches/{quote(branch_name, safe='')}",
         )
         return {"name": data.get("name"), "commit_sha": (data.get("commit") or {}).get("sha")}
+
+    def tree(self, owner, name, commit_sha):
+        data, _ = self.request_json(
+            "GET",
+            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/git/trees/{quote(commit_sha, safe='')}",
+            params={"recursive": "1"},
+        )
+        return data
+
+    def blob(self, owner, name, blob_sha):
+        data, _ = self.request_json(
+            "GET",
+            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/git/blobs/{quote(blob_sha, safe='')}",
+        )
+        if data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
+            raise GitHubServiceError("GitHub returned an unsupported file encoding.", 502)
+        try:
+            return base64.b64decode(data["content"], validate=False)
+        except (ValueError, TypeError) as error:
+            raise GitHubServiceError("GitHub returned an invalid file payload.", 502) from error
     def download_archive(self, owner, name, branch_name):
         path = f"{GITHUB_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/zipball/{quote(branch_name, safe='')}"
         archive_limit = current_app.config["GITHUB_MAX_ARCHIVE_BYTES"]

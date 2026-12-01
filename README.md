@@ -157,7 +157,7 @@ For expiring user tokens, the backend stores and refreshes the refresh token whe
 
 The frontend keeps the repository browser on `/integrations/github`. Select a listed repository or paste a URL such as `https://github.com/owner/repository`, then click **Connect Repository**. No internal project is required. The backend verifies access through the GitHub App API, reads repository metadata and the default branch's latest commit SHA, and stores it in PostgreSQL for the authenticated user.
 
-The authenticated endpoint `POST /api/github/repositories/associate` accepts either the listed repository's `owner` and `repository`, or a `repository_url`. An optional `project_id` can retain compatibility with project association, but the frontend does not require or send one. It returns repository ID, name, owner, full name, URL, description, default branch, visibility, and latest commit SHA. Metadata is stored in the existing `repository_imports` table with `connected_by_user_id`; a partial unique index prevents duplicate user-owned repository rows. `GET /api/github/repositories/metadata` returns the current user's saved rows. No repository files are fetched. Example manual URL request:
+The authenticated endpoint `POST /api/github/repositories/associate` accepts either the listed repository's `owner` and `repository`, or a `repository_url`. An optional `project_id` can retain compatibility with project association, but the frontend does not require or send one. It returns repository ID, name, owner, full name, URL, description, default branch, visibility, and latest commit SHA. Metadata is stored in the existing `repository_imports` table with `connected_by_user_id`; a partial unique index prevents duplicate user-owned repository rows. `GET /api/github/repositories/metadata` returns the current user's saved rows.
 
 ```powershell
 $body = @{ repository_url = 'https://github.com/octocat/Hello-World' } | ConvertTo-Json
@@ -166,11 +166,37 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:5000/api/github/repositorie
 
 The URL must use `github.com` and contain exactly an owner and repository name. Private repositories are accepted when the connected GitHub account can access them; inaccessible repositories return a not-found/access message, missing permissions return `403`, rate limits return `429` with a retry hint, and invalid URLs return `400`. The old `POST /api/github/repositories/import` endpoint returns `410 Gone` and does not download source code.
 
+### Ingest and browse repository source files
+
+Select **Ingest repository** on a saved repository card. The backend reads the selected branch's commit and Git tree, downloads supported text blobs, and stores their original relative paths and contents in PostgreSQL. The UI polls the ingestion status and displays discovered, supported, downloaded, skipped, and stored file counts plus source size. Select a stored file to view its contents. Re-ingesting the same commit is a no-op; changed commits reuse unchanged blobs where possible. Repository files are never executed.
+
+The routes are authenticated and scoped to the connected user, or to a project member for project-linked repositories. Project administrators start ingestion. The routes use the repository metadata row's database ID:
+
+- `POST /api/github/repositories/<repository_id>/ingest` with optional `{ "branch_name": "main" }` starts ingestion and returns `202`.
+- `GET /api/github/repositories/<repository_id>/ingestion-status` returns stage and counters.
+- `GET /api/github/repositories/<repository_id>/files?page=1&per_page=100` lists stored paths without returning file contents.
+- `GET /api/github/repositories/<repository_id>/files/<file_id>` returns one stored file and its contents.
+
+`imported_repository_files` stores `repository_import_id`, path, filename, extension, language, content, size, branch, commit, and content hashes. `repository_imports` tracks stage, progress, counts, bytes, and the last ingested commit. Default safety limits are 2,000 source files, 1 MiB per file, 25 MiB total, and 100,000 tree entries; configure `GITHUB_MAX_IMPORT_FILES`, `GITHUB_MAX_SOURCE_FILE_BYTES`, `GITHUB_MAX_IMPORT_BYTES`, and `GITHUB_MAX_TREE_ENTRIES` in `backend/.env`. Unsupported extensions, generated files, common build/dependency directories, environment/secret files, binary or invalid UTF-8 content, and oversized files are skipped. API and rate-limit errors mark the ingestion as failed with a displayed message.
+
+To verify stored data in PostgreSQL, use the repository metadata row ID returned by the UI or `GET /api/github/repositories/metadata`:
+
+```sql
+SELECT path AS file_path, file_name, file_extension, language, branch_name, commit_sha,
+       size_bytes AS file_size, imported_at AS created_at, updated_at
+FROM imported_repository_files
+WHERE repository_import_id = <repository_metadata_id>
+ORDER BY file_path;
+```
+
+To verify the stored contents, select `file_content` in the application file viewer or query a specific path in `imported_repository_files`. The database table uses the existing column names `path`, `content`, and `size_bytes` for those fields.
+
 ### Test repository selection
 
 1. Sign in and open **GitHub** from the sidebar.
 2. Select a repository card or paste its URL, then click **Connect Repository**. Confirm the success message and metadata card show owner/name, ID, default branch, visibility, and latest commit SHA. Refresh the page and confirm the saved repository is still displayed.
-3. In the URL field, enter `https://github.com/octocat/Hello-World` and connect it. Try `https://github.com/owner` or a repository your GitHub account cannot access to see validation and access errors. Reconnect the same repository and confirm it remains a single metadata row for your account.
+3. Click **Ingest repository** on a saved repository. Wait for **Completed**, confirm the counters, open a file, then run the SQL query above to inspect its path and commit in PostgreSQL.
+4. In the URL field, enter `https://github.com/octocat/Hello-World` and connect it. Try `https://github.com/owner` or a repository your GitHub account cannot access to see validation and access errors. Reconnect the same repository and confirm it remains a single metadata row for your account.
 
 ### View backend logs
 
