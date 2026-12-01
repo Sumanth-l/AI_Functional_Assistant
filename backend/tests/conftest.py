@@ -12,6 +12,16 @@ class TestConfig(Config):
     JWT_SECRET_KEY = "test-only-jwt-secret-with-more-than-32-bytes"
     SQLALCHEMY_DATABASE_URI = "sqlite://"
     SQLALCHEMY_ENGINE_OPTIONS = {}
+    RAG_EMBEDDING_PROVIDER = "openai_compatible"
+    RAG_EMBEDDING_MODEL = "Qwen3-Embedding-4B"
+    RAG_EMBEDDING_DIMENSIONS = 3072
+    RAG_VECTOR_DIMENSIONS = 3072
+    RAG_EMBEDDING_BASE_URL = ""
+    RAG_EMBEDDING_API_KEY = ""
+    GEMINI_API_KEY = ""
+    RAG_EMBEDDING_MAX_RETRIES = 3
+    RAG_EMBEDDING_RETRY_BASE_SECONDS = 0
+    RAG_EMBEDDING_RETRY_MAX_SECONDS = 0
     FRONTEND_ORIGIN = "http://localhost:5173"
     GITHUB_CLIENT_ID = "test-github-client"
     GITHUB_CLIENT_SECRET = "test-github-secret"

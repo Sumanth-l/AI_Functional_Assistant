@@ -1,0 +1,166 @@
+{
+  "question_count": 8,
+  "recall_at_5": 0.8542,
+  "precision_at_5": 0.3,
+  "mrr": 0.6875,
+  "citation_source_accuracy": 1.0,
+  "citation_references_checked": 40,
+  "per_question": [
+    {
+      "question": "Which function filters tasks assigned to the current user?",
+      "recall_at_5": 1.0,
+      "precision_at_5": 0.2,
+      "reciprocal_rank": 0.5,
+      "retrieved_paths": [
+        "client/frontend/src/pages/TaskListPage.jsx",
+        "client/frontend/src/features/tasks/tasksSlice.js",
+        "server/routes/taskRoute.js",
+        "server/routes/userRoute.js",
+        "client/frontend/src/features/users/usersSlice.js"
+      ],
+      "relevant_paths": [
+        "client/frontend/src/features/tasks/tasksSlice.js"
+      ]
+    },
+    {
+      "question": "Which HTTP route deletes a task?",
+      "recall_at_5": 1.0,
+      "precision_at_5": 0.2,
+      "reciprocal_rank": 1.0,
+      "retrieved_paths": [
+        "server/routes/taskRoute.js",
+        "client/frontend/src/features/tasks/tasksSlice.js",
+        "client/frontend/src/pages/TaskDetailPage.jsx",
+        "client/frontend/src/App.jsx",
+        "client/frontend/package-lock.json"
+      ],
+      "relevant_paths": [
+        "server/routes/taskRoute.js"
+      ]
+    },
+    {
+      "question": "Where does the task form reject an empty title?",
+      "recall_at_5": 1.0,
+      "precision_at_5": 0.4,
+      "reciprocal_rank": 1.0,
+      "retrieved_paths": [
+        "server/routes/taskRoute.js",
+        "client/frontend/src/components/AddTaskForm.jsx",
+        "client/frontend/src/pages/TaskListPage.jsx",
+        "client/frontend/src/features/tasks/tasksSlice.js",
+        "client/frontend/package-lock.json"
+      ],
+      "relevant_paths": [
+        "client/frontend/src/components/AddTaskForm.jsx",
+        "server/routes/taskRoute.js"
+      ]
+    },
+    {
+      "question": "Which values are allowed for task status and what is the default?",
+      "recall_at_5": 0.5,
+      "precision_at_5": 0.2,
+      "reciprocal_rank": 0.25,
+      "retrieved_paths": [
+        "server/routes/taskRoute.js",
+        "server/routes/userRoute.js",
+        "client/frontend/README.md",
+        "server/models/task.js",
+        "client/frontend/src/features/tasks/tasksSlice.js"
+      ],
+      "relevant_paths": [
+        "client/frontend/src/pages/TaskDetailPage.jsx",
+        "server/models/task.js"
+      ]
+    },
+    {
+      "question": "How is a task assigned to a user when it is created?",
+      "recall_at_5": 0.3333,
+      "precision_at_5": 0.2,
+      "reciprocal_rank": 1.0,
+      "retrieved_paths": [
+        "server/routes/taskRoute.js",
+        "server/routes/userRoute.js",
+        "client/frontend/src/pages/TaskListPage.jsx",
+        "client/frontend/README.md",
+        "client/frontend/src/features/tasks/tasksSlice.js"
+      ],
+      "relevant_paths": [
+        "client/frontend/src/components/AddTaskForm.jsx",
+        "server/models/task.js",
+        "server/routes/taskRoute.js"
+      ]
+    },
+    {
+      "question": "How does the assigned to me filter work across the task screen and state selector?",
+      "recall_at_5": 1.0,
+      "precision_at_5": 0.4,
+      "reciprocal_rank": 0.5,
+      "retrieved_paths": [
+        "server/routes/taskRoute.js",
+        "client/frontend/src/pages/TaskListPage.jsx",
+        "client/frontend/src/features/tasks/tasksSlice.js",
+        "server/routes/userRoute.js",
+        "client/frontend/README.md"
+      ],
+      "relevant_paths": [
+        "client/frontend/src/features/tasks/tasksSlice.js",
+        "client/frontend/src/pages/TaskListPage.jsx"
+      ]
+    },
+    {
+      "question": "Which model stores the assigneeId and dueDate fields?",
+      "recall_at_5": 1.0,
+      "precision_at_5": 0.2,
+      "reciprocal_rank": 0.25,
+      "retrieved_paths": [
+        "client/frontend/src/components/AddTaskForm.jsx",
+        "server/routes/taskRoute.js",
+        "server/routes/userRoute.js",
+        "server/models/task.js",
+        "client/frontend/src/pages/TaskListPage.jsx"
+      ],
+      "relevant_paths": [
+        "server/models/task.js"
+      ]
+    },
+    {
+      "question": "What user roles and authorization checks are implemented?",
+      "recall_at_5": 1.0,
+      "precision_at_5": 0.6,
+      "reciprocal_rank": 1.0,
+      "retrieved_paths": [
+        "server/routes/userRoute.js",
+        "server/routes/taskRoute.js",
+        "client/frontend/src/features/users/usersSlice.js",
+        "client/frontend/README.md",
+        "server/models/user.js"
+      ],
+      "relevant_paths": [
+        "server/models/user.js",
+        "server/routes/taskRoute.js",
+        "server/routes/userRoute.js"
+      ]
+    }
+  ],
+  "generated_at": "2026-12-01T06:47:09.922963+00:00",
+  "repository": "Sumanth-l/Task_Tracker",
+  "repository_id": 3,
+  "branch_name": "main",
+  "commit_sha": "3d1f75dd8b916c90cb80d902fe4edba953bc7223",
+  "index_status": "waiting_for_provider",
+  "embedding_model": "Qwen3-Embedding-4B",
+  "embedding_dimensions": 2560,
+  "reranker_model": "Qwen3-Reranker-4B",
+  "reranker_configured": false,
+  "embedding_configured": false,
+  "embedding_model_comparison": {
+    "alternative": "voyage-code-4",
+    "status": "not_run",
+    "reason": "No Voyage API credential is configured; no second model is mixed into the Qwen vector index."
+  },
+  "limitations": [
+    "Metrics describe the active retrieval path and repository-specific labels, not answer-generation quality.",
+    "Keyword-only results do not measure semantic embedding or reranker quality.",
+    "Recall and precision depend on the listed relevant source paths in this small evaluation set."
+  ]
+}

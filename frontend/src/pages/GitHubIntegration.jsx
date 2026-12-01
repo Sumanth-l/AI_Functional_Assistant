@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Check, ExternalLink, Github, LockKeyhole, RefreshCw, Search, Unplug } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
 import WorkspaceShell from '../components/WorkspaceShell.jsx';
-import RepositoryIngestionPanel from '../components/RepositoryIngestionPanel.jsx';
+import RepositoryProcessingDashboard from '../components/RepositoryProcessingDashboard.jsx';
 import { beginGitHubConnection, associateGitHubRepository, disconnectGitHub, getConnectedRepositoryMetadata, getGitHubRepositories, getGitHubStatus } from '../services/githubService.js';
 import '../github.css';
 
@@ -40,6 +40,7 @@ export default function GitHubIntegration() {
   const [connection, setConnection] = useState(null);
   const [repositories, setRepositories] = useState([]);
   const [savedRepositories, setSavedRepositories] = useState([]);
+  const [activeSavedRepositoryId, setActiveSavedRepositoryId] = useState(null);
   const [page, setPage] = useState(1);
   const [hasNext, setHasNext] = useState(false);
   const [search, setSearch] = useState('');
@@ -77,7 +78,13 @@ export default function GitHubIntegration() {
       setConnection(result);
       try {
         const metadataResult = await getConnectedRepositoryMetadata();
-        setSavedRepositories(metadataResult.repositories || []);
+        const saved = metadataResult.repositories || [];
+        setSavedRepositories(saved);
+        setActiveSavedRepositoryId((current) => {
+          if (saved.some((item) => item.id === current)) return current;
+          const preferred = Number(window.localStorage.getItem('github.activeRepositoryId'));
+          return saved.find((item) => item.id === preferred)?.id || null;
+        });
       } catch (metadataError) {
         setError(errorMessage(metadataError));
       }
@@ -157,6 +164,8 @@ export default function GitHubIntegration() {
       setRepositoryUrl(result.repository.html_url);
       setValidationResult(result.repository_metadata);
       setSavedRepositories((current) => [result.repository_metadata, ...current.filter((item) => item.repository_id !== result.repository_metadata.repository_id)]);
+      setActiveSavedRepositoryId(result.repository_metadata.id);
+      window.localStorage.setItem('github.activeRepositoryId', String(result.repository_metadata.id));
       setNotice(result.message);
     } catch (requestError) {
       setError(errorMessage(requestError));
@@ -172,6 +181,7 @@ export default function GitHubIntegration() {
   }), [repositories, search, visibility]);
   const parsedRepositoryUrl = useMemo(() => parseGitHubRepositoryUrl(repositoryUrl), [repositoryUrl]);
   const repositoryMetadata = validationResult || savedRepositories[0];
+  const activeSavedRepository = savedRepositories.find((item) => item.id === activeSavedRepositoryId);
 
   return (
     <WorkspaceShell activeNav="GitHub" breadcrumb="GitHub integration">
@@ -226,15 +236,20 @@ export default function GitHubIntegration() {
           </section>}
           {savedRepositories.length > 0 && <section className="github-metadata-card panel">
             <div className="panel-kicker">SAVED REPOSITORIES</div>
-            <h2>Repository metadata in PostgreSQL</h2>
+            <h2>Choose a repository to prepare</h2>
             <div className="github-saved-repositories">{savedRepositories.map((repository) => <article className="github-saved-repository panel" key={repository.id}>
               <div className="github-repo-top"><span className="github-repo-owner">{repository.owner}</span><span className={`visibility-badge visibility-${repository.visibility}`}>{repository.visibility}</span></div>
               <h3>{repository.repository_name}</h3><p>{repository.description || 'No repository description provided.'}</p>
               <div className="github-repo-meta"><span>Default branch: {repository.default_branch}</span><span>ID: {repository.repository_id}</span></div>
               <a className="github-saved-repository-link" href={repository.repository_url} target="_blank" rel="noreferrer">Open repository <ExternalLink size={12} /></a>
-              <RepositoryIngestionPanel repository={repository} />
+              <button className={repository.id === activeSavedRepositoryId ? 'secondary-button' : 'primary-button'} type="button"
+                aria-pressed={repository.id === activeSavedRepositoryId}
+                onClick={() => { setActiveSavedRepositoryId(repository.id); window.localStorage.setItem('github.activeRepositoryId', String(repository.id)); }}>
+                {repository.id === activeSavedRepositoryId ? 'Selected' : 'Prepare repository'}
+              </button>
             </article>)}</div>
           </section>}
+          {activeSavedRepository && <RepositoryProcessingDashboard repository={activeSavedRepository} />}
         </> : <section className="github-connect-panel panel"><span className="github-connect-icon"><Github size={30} /></span><div className="eyebrow">REPOSITORY ACCESS</div><h2>Connect your GitHub account</h2><p>Authorize the assistant to list and read the repositories available to your GitHub account. GitHub credentials stay on the backend and are never sent to this browser.</p>{connection?.reauthorization_required && <div className="project-alert">Your previous GitHub authorization has expired or been revoked. Reconnect to continue.</div>}<button className="primary-button" type="button" onClick={handleConnect} disabled={connecting}><Github size={16} />{connecting ? 'Redirecting to GitHub…' : 'Connect GitHub'}</button><small>Repository access is limited by the GitHub App permissions and installation.</small></section>}
       </div>
     </WorkspaceShell>

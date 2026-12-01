@@ -7,7 +7,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..extensions import db
-from ..models import GitHubConnection, GitHubOAuthState, ImportedRepositoryFile, Project, ProjectMember, RepositoryImport, User
+from ..models import CodeEntity, GitHubConnection, GitHubOAuthState, ImportedRepositoryFile, Project, ProjectMember, RepositoryAnalysis, RepositoryImport, RepositoryModule, User
 from ..services.github_service import (
     GitHubClient,
     GitHubConfigurationError,
@@ -25,6 +25,7 @@ from ..services.repository_ingestion_service import (
     repository_ingestion_snapshot,
     start_repository_ingestion,
 )
+from ..services.repository_analysis_service import ACTIVE_ANALYSIS_STATES, analysis_snapshot, start_repository_analysis
 
 github_blueprint = Blueprint("github", __name__)
 GITHUB_REPOSITORY_PART = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
@@ -373,7 +374,7 @@ def list_connected_repository_metadata():
     return jsonify(status="success", repositories=[repository.to_summary() for repository in repositories]), 200
 
 
-def _repository_for_actor(repository_id, actor, *, require_admin=False):
+def _repository_for_actor(repository_id, actor, *, require_admin=False, admin_message="ingest repository files"):
     repository = db.session.get(RepositoryImport, repository_id)
     if not repository:
         return None, (jsonify(status="error", message="Repository not found."), 404)
@@ -385,7 +386,7 @@ def _repository_for_actor(repository_id, actor, *, require_admin=False):
     if not membership:
         return None, (jsonify(status="error", message="Repository not found."), 404)
     if require_admin and membership.role != "admin":
-        return None, (jsonify(status="error", message="Project administrator permission is required to ingest repository files."), 403)
+        return None, (jsonify(status="error", message=f"Project administrator permission is required to {admin_message}."), 403)
     return repository, None
 
 
@@ -395,7 +396,7 @@ def ingest_repository(repository_id):
     actor = _actor()
     if not actor:
         return jsonify(status="error", message="The authenticated user is no longer available."), 401
-    repository, error = _repository_for_actor(repository_id, actor, require_admin=True)
+    repository, error = _repository_for_actor(repository_id, actor, require_admin=True, admin_message="ingest repository files")
     if error:
         return error
     connection, error = _connection_for(actor)
@@ -493,6 +494,134 @@ def get_ingested_repository_file(repository_id, file_id):
     if not file:
         return jsonify(status="error", message="Repository file not found."), 404
     return jsonify(status="success", file=file.to_summary(include_content=True)), 200
+
+
+@github_blueprint.post("/repositories/<int:repository_id>/analyze")
+@jwt_required()
+def analyze_repository(repository_id):
+    actor = _actor()
+    if not actor:
+        return jsonify(status="error", message="The authenticated user is no longer available."), 401
+    repository, error = _repository_for_actor(repository_id, actor, require_admin=True, admin_message="run repository analysis")
+    if error:
+        return error
+    commit_sha = repository.last_imported_commit_sha
+    if repository.ingestion_status != "completed" or not commit_sha:
+        return jsonify(status="error", message="Ingest the repository source files successfully before starting analysis."), 409
+    existing = RepositoryAnalysis.query.filter_by(repository_import_id=repository.id, commit_sha=commit_sha).first()
+    if existing and existing.status in ACTIVE_ANALYSIS_STATES:
+        return jsonify(status="success", message="Repository analysis is already running.", analysis=existing.to_dict()), 202
+    body = request.get_json(silent=True) or {}
+    force = isinstance(body, dict) and body.get("force") is True
+    if existing and existing.status == "completed" and not force:
+        return jsonify(status="success", message="This repository commit has already been analyzed.", analysis=existing.to_dict()), 200
+    try:
+        if existing is None:
+            existing = RepositoryAnalysis(repository_import_id=repository.id, project_id=repository.project_id,
+                commit_sha=commit_sha, branch_name=repository.selected_branch, status="queued", stage="queued")
+            db.session.add(existing)
+            db.session.flush()
+        else:
+            existing.project_id = repository.project_id
+            existing.branch_name = repository.selected_branch
+            existing.status, existing.stage, existing.progress = "queued", "queued", 0
+        db.session.commit()
+        start_repository_analysis(current_app._get_current_object(), repository.id, commit_sha, actor.id)
+        return jsonify(status="success", message="Repository analysis started.", analysis=existing.to_dict()), 202
+    except SQLAlchemyError as error:
+        db.session.rollback()
+        current_app.logger.error("Could not start repository analysis repository_id=%s error=%s", repository_id, type(error).__name__)
+        return jsonify(status="error", message="Repository analysis could not be started."), 503
+
+
+@github_blueprint.get("/repositories/<int:repository_id>/analysis-status")
+@jwt_required()
+def repository_analysis_status(repository_id):
+    actor = _actor()
+    if not actor:
+        return jsonify(status="error", message="The authenticated user is no longer available."), 401
+    repository, error = _repository_for_actor(repository_id, actor)
+    if error:
+        return error
+    result = analysis_snapshot(repository.id, request.args.get("commit_sha") or repository.last_imported_commit_sha)
+    return jsonify(status="success", analysis=result), 200
+
+
+def _analysis_for_actor(repository_id, actor):
+    repository, error = _repository_for_actor(repository_id, actor)
+    if error:
+        return None, None, error
+    commit_sha = request.args.get("commit_sha") or repository.last_imported_commit_sha
+    if not commit_sha:
+        return repository, None, (jsonify(status="error", message="No ingested repository commit is available for analysis."), 409)
+    analysis = RepositoryAnalysis.query.filter_by(repository_import_id=repository.id, commit_sha=commit_sha).first()
+    if not analysis:
+        return repository, None, (jsonify(status="error", message="This commit has not been analyzed yet."), 404)
+    return repository, analysis, None
+
+
+@github_blueprint.get("/repositories/<int:repository_id>/analysis")
+@jwt_required()
+def get_repository_analysis(repository_id):
+    actor = _actor()
+    if not actor:
+        return jsonify(status="error", message="The authenticated user is no longer available."), 401
+    repository, analysis, error = _analysis_for_actor(repository_id, actor)
+    if error:
+        return error
+    type_counts = dict(db.session.query(CodeEntity.entity_type, db.func.count(CodeEntity.id))
+                       .filter_by(analysis_id=analysis.id).group_by(CodeEntity.entity_type).all())
+    result = analysis.to_dict()
+    result.update({"entity_counts": type_counts, "total_entities": sum(type_counts.values()),
+                   "total_functions": sum(type_counts.get(name, 0) for name in ("function", "method", "controller", "service")),
+                   "total_classes": type_counts.get("class", 0) + type_counts.get("database_model", 0),
+                   "module_count": RepositoryModule.query.filter_by(analysis_id=analysis.id).count(),
+                   "api_routes": [entity.to_dict() for entity in CodeEntity.query.filter_by(analysis_id=analysis.id, entity_type="api_route").order_by(CodeEntity.file_path, CodeEntity.line_start).limit(500).all()],
+                   "database_models": [entity.to_dict() for entity in CodeEntity.query.filter(CodeEntity.analysis_id == analysis.id, CodeEntity.entity_type.in_({"database_model", "database_table", "database_relationship"})).order_by(CodeEntity.file_path, CodeEntity.line_start).limit(500).all()]})
+    return jsonify(status="success", analysis=result), 200
+
+
+@github_blueprint.get("/repositories/<int:repository_id>/modules")
+@jwt_required()
+def list_repository_modules(repository_id):
+    actor = _actor()
+    if not actor:
+        return jsonify(status="error", message="The authenticated user is no longer available."), 401
+    repository, analysis, error = _analysis_for_actor(repository_id, actor)
+    if error:
+        return error
+    modules = RepositoryModule.query.filter_by(analysis_id=analysis.id).order_by(RepositoryModule.module_key.asc()).all()
+    return jsonify(status="success", commit_sha=analysis.commit_sha, modules=[module.to_dict() for module in modules]), 200
+
+
+@github_blueprint.get("/repositories/<int:repository_id>/entities")
+@jwt_required()
+def list_repository_entities(repository_id):
+    actor = _actor()
+    if not actor:
+        return jsonify(status="error", message="The authenticated user is no longer available."), 401
+    repository, analysis, error = _analysis_for_actor(repository_id, actor)
+    if error:
+        return error
+    try:
+        page, per_page, error = _page_parameters()
+        if error:
+            return error
+        query = CodeEntity.query.filter_by(analysis_id=analysis.id)
+        for parameter, column in (("entity_type", CodeEntity.entity_type), ("file_path", CodeEntity.file_path)):
+            value = request.args.get(parameter)
+            if value:
+                query = query.filter(column == value[:2048])
+        if request.args.get("module_id", "").isdigit():
+            query = query.filter_by(module_id=int(request.args["module_id"]))
+        total = query.count()
+        entities = query.order_by(CodeEntity.file_path.asc(), CodeEntity.line_start.asc(), CodeEntity.id.asc()).offset((page - 1) * per_page).limit(per_page).all()
+        return jsonify(status="success", commit_sha=analysis.commit_sha, entities=[entity.to_dict() for entity in entities],
+            total=total, page=page, per_page=per_page, has_next=page * per_page < total), 200
+    except SQLAlchemyError as error:
+        db.session.rollback()
+        current_app.logger.error("Could not list repository entities repository_id=%s error=%s", repository_id, type(error).__name__)
+        return jsonify(status="error", message="Repository entities could not be loaded."), 503
 
 
 @github_blueprint.post("/repositories/import")

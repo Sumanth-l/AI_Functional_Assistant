@@ -7,3 +7,4 @@ python-dotenv>=1.0,<2.0
 psycopg[binary]>=3.2,<4.0
 requests>=2.32,<3.0
 cryptography>=43,<47
+tree-sitter-language-pack>=0.13,<1.0

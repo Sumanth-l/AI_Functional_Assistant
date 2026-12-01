@@ -191,6 +191,106 @@ ORDER BY file_path;
 
 To verify the stored contents, select `file_content` in the application file viewer or query a specific path in `imported_repository_files`. The database table uses the existing column names `path`, `content`, and `size_bytes` for those fields.
 
+### Analyze repository code structure
+
+After ingestion completes, select **Analyze repository** on the saved repository card. Analysis runs against the stored branch and commit snapshot only; repository source code is parsed as text and never executed. Python uses the built-in AST. JavaScript, TypeScript/TSX, Java, SQL, HTML, and CSS use the bundled grammars from `tree-sitter-language-pack` (the dependency is included in `backend/requirements.txt`). Individual parser failures are saved in the analysis file results and do not stop other files.
+
+The analysis stores language file counts, source-evidenced technologies, modules derived from repository folders, and code entities with their source path and line range. Results are keyed to the ingested commit and are not mixed across commits. An optional `force` value on the analyze request reruns that same commit, for example after updating the parser dependency:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:5000/api/github/repositories/<repository_id>/analyze -ContentType 'application/json' -Headers $headers -Body '{"force":true}'
+```
+
+Analysis routes use the same authentication and repository/project access rules as ingestion:
+
+- `POST /api/github/repositories/<repository_id>/analyze` starts analysis for the latest successfully ingested commit.
+- `GET /api/github/repositories/<repository_id>/analysis-status` returns progress and commit SHA.
+- `GET /api/github/repositories/<repository_id>/analysis` returns language counts, detected technology evidence, entity counts, routes, and database structures.
+- `GET /api/github/repositories/<repository_id>/modules` lists folder-derived modules and evidence files.
+- `GET /api/github/repositories/<repository_id>/entities?module_id=<id>` lists extracted symbols for the current commit or selected module.
+
+The results are in `repository_analyses`, `repository_modules`, and `code_entities`. To check that the line references match the stored source, join an entity to its ingested file:
+
+```sql
+SELECT e.entity_type, e.name, e.file_path, e.line_start, e.line_end,
+       e.commit_sha, f.content
+FROM code_entities AS e
+JOIN imported_repository_files AS f
+  ON f.repository_import_id = e.repository_import_id
+ AND f.path = e.file_path
+ AND f.commit_sha = e.commit_sha
+WHERE e.repository_import_id = <repository_metadata_id>
+ORDER BY e.file_path, e.line_start;
+```
+
+The UI shows each entity's path and line span and each module's supporting file paths; use that query or the existing file viewer to compare the corresponding source lines. Framework detections include evidence file paths and line numbers, and dependency names alone do not count as proof of framework usage.
+
+### Repository knowledge base and retrieval
+
+The Knowledge Base panel appears below functional analysis for each technically analyzed repository. Select **Build knowledge base** to create path- and line-preserving chunks from parser entities, safe file context, and source-evidenced functional records. Large blocks get parent/child records and overlapping line-based pieces; unchanged hashes retain their existing vectors on a rebuild. Obvious secret files and source files containing recognized hard-coded credentials are skipped.
+
+The PostgreSQL migration enables `vector` and creates `repository_knowledge_chunks` with a 2,560-dimensional vector and an HNSW half-vector expression index, plus a GIN full-text index. The Qwen3-Embedding-4B model card lists a 2,560 output dimension; the code rejects dimension mismatches. The backend does not download or run 4B weights locally. [Qwen3-Embedding-4B model card](https://huggingface.co/Qwen/Qwen3-Embedding-4B)
+
+Set the hosted endpoints in `backend/.env` (do not add credentials to the frontend):
+
+```dotenv
+RAG_EMBEDDING_MODEL=Qwen3-Embedding-4B
+RAG_EMBEDDING_DIMENSIONS=2560
+RAG_EMBEDDING_BASE_URL=http://127.0.0.1:8001/v1
+RAG_EMBEDDING_API_KEY=
+RAG_RERANKER_MODEL=Qwen3-Reranker-4B
+RAG_RERANK_BASE_URL=http://127.0.0.1:8002
+RAG_RERANK_API_KEY=
+RAG_RERANK_API_STYLE=tei
+```
+
+The embedding service must expose an OpenAI-compatible `/embeddings` route. The reranker adapter supports TEI-style `/rerank` (`query`, `texts`) and Cohere-style (`query`, `documents`) responses. If the embedding endpoint is missing, indexing still saves chunks and pauses in a resumable `waiting_for_provider` status; keyword search remains available. Missing reranking is surfaced and results retain RRF order. Generation settings are separate; Step 6 intentionally returns sourced retrieval results and does not add a conversational answer-generation interface.
+
+Authenticated API endpoints use the existing repository ownership/project-member checks. Build requires the repository owner or project admin; status/statistics/search require repository access:
+
+- `POST /api/repositories/<repository_id>/knowledge-base/build` starts or resumes indexing; `{"force":true}` creates a new build version.
+- `GET /api/repositories/<repository_id>/knowledge-base/status` returns current status and counts.
+- `GET /api/repositories/<repository_id>/knowledge-base/statistics` returns chunk/model statistics.
+- `POST /api/repositories/<repository_id>/search` with `{"question":"..."}` runs query understanding, keyword/dense retrieval, RRF, optional reranking, and evidence expansion.
+
+To inspect persisted metadata and source locations:
+
+```sql
+SELECT chunk_type, embedding_status, count(*)
+FROM repository_knowledge_chunks
+WHERE repository_import_id = <repository_id>
+  AND commit_sha = '<commit_sha>' AND branch_name = '<branch>'
+GROUP BY chunk_type, embedding_status ORDER BY chunk_type, embedding_status;
+
+SELECT chunk_type, file_path, start_line, end_line, entity_name, embedding_model, embedding_status
+FROM repository_knowledge_chunks
+WHERE repository_import_id = <repository_id> AND commit_sha = '<commit_sha>'
+ORDER BY file_path, start_line;
+```
+
+The evaluation dataset and runner use actual Task_Tracker source paths:
+
+```powershell
+cd backend
+.\.venv-py310\Scripts\python.exe scripts\evaluate_repository_rag.py --repository-id 3 --output evaluation\rag_retrieval_report.json
+```
+
+The committed `backend/evaluation/task_tracker_keyword_baseline.json` records the keyword-only baseline for the stored commit. Qwen embeddings/reranking and the optional `voyage-code-4` comparison were not run because no hosted inference or Voyage credentials are configured. The report therefore measures the available keyword path only; it is not a claim of production semantic retrieval quality.
+
+### Analyze application functionality
+
+After technical analysis completes for the current ingested commit, open the repository analysis card and choose **Analyze functionality**. This deterministic analysis links screens, frontend API calls, mounted backend routes, validation code, and database models using source evidence; it never executes repository code. Roles are reported only when explicit role declarations or checks appear in source. Missing role checks are presented as a limited static finding, not as proof that the running application has no access controls.
+
+Functional results are versioned by repository and commit in `functional_analyses`, `functional_features`, `business_rules`, `functional_user_roles`, `functional_workflows`, `functional_workflow_steps`, and `functional_module_relationships`. Evidence records include source paths and line ranges. The UI lets you open an evidence reference and inspect the corresponding stored source lines.
+
+The functional API uses the existing JWT and repository/project membership checks:
+
+- `POST /api/repositories/<repository_id>/functional-analysis` starts analysis; send `{"force":true}` to create a new version for the same commit.
+- `GET /api/repositories/<repository_id>/functional-analysis` returns the latest status and overview for the current commit.
+- `GET /api/repositories/<repository_id>/features`, `/business-rules`, `/roles`, and `/workflows` return the commit-scoped records and their evidence.
+
+To verify a result, compare its commit SHA to `repository_imports.last_imported_commit_sha`, open any evidence link in the UI, and confirm that its highlighted line range matches the named feature, validation, endpoint, or model in the stored file. The analysis is entirely source-based; inferred purpose or absence of explicit roles is labeled as an interpretation where appropriate.
+
 ### Test repository selection
 
 1. Sign in and open **GitHub** from the sidebar.

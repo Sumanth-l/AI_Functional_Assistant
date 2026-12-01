@@ -74,7 +74,8 @@ def create_app(config_object=Config):
     if not app.config.get("JWT_SECRET_KEY"):
         app.config["JWT_SECRET_KEY"] = app.config["SECRET_KEY"]
 
-    CORS(app, resources={r"/api/*": {"origins": app.config["FRONTEND_ORIGIN"], "allow_headers": ["Authorization", "Content-Type"]}})
+    CORS(app, resources={r"/api/*": {"origins": app.config["FRONTEND_ORIGIN"],
+        "allow_headers": ["Authorization", "Content-Type"], "max_age": 600}})
     db.init_app(app)
     migrate.init_app(app, db)
     jwt.init_app(app)
