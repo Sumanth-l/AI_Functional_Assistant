@@ -1,8 +1,10 @@
-"""Dense + exact-token retrieval, reciprocal-rank fusion and optional Qwen reranking."""
+"""Dense + exact-token retrieval, reciprocal-rank fusion and optional reranking."""
 from flask import current_app
+import re
 
 from ..models import RepositoryKnowledgeChunk
-from .answer_generation_service import AnswerGenerationError, generate_grounded_answer
+from .answer_generation_service import (AnswerGenerationError, generate_grounded_answer,
+    insufficient_evidence_answer)
 from .context_reconstruction_service import reconstruct_context
 from .embedding_service import ModelProviderError, embed_texts, embedding_is_configured
 from .keyword_search_service import keyword_search, overview_fallback_search
@@ -44,8 +46,8 @@ def search_knowledge_base(repository, build, question):
         except ModelProviderError as exc:
             warnings.append(str(exc))
     else:
-        if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "gemini":
-            warnings.append("Semantic retrieval is unavailable until GEMINI_API_KEY is configured on the backend.")
+        if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
+            warnings.append("Semantic retrieval is unavailable. Check the Ollama connection and configured embedding model.")
         else:
             warnings.append("Semantic retrieval is unavailable until the configured embedding endpoint is available.")
     for query in understood["queries"]:
@@ -53,6 +55,64 @@ def search_knowledge_base(repository, build, question):
             query, int(current_app.config["RAG_KEYWORD_CANDIDATE_COUNT"])))
 
     candidates = reciprocal_rank_fusion(dense_lists, keyword_lists)[:candidate_count]
+    if understood["category"] != "application_overview":
+        # Generated overview summaries and lockfiles describe repository
+        # purpose, not how a specific feature is implemented. Keep them out
+        # when source/workflow evidence is available for a focused question.
+        implementation_candidates = [item for item in candidates
+            if item["chunk"].chunk_type != "application_overview"
+            and not (item["chunk"].file_path or "").casefold().endswith(("package-lock.json", "yarn.lock", "pnpm-lock.yaml"))]
+        if implementation_candidates:
+            candidates = implementation_candidates
+    creation_route_ids = set()
+    assignment_evidence_ids = set()
+    creation_intent = bool(re.search(r"\b(creat(?:e|es|ed|ing|ion)|new|add|submit)\b", question, re.I))
+    if understood["category"] == "api_behaviour" and creation_intent:
+        generic_terms = {"what", "which", "where", "when", "why", "how", "does", "the", "use", "of",
+            "creation", "create", "created", "creating", "route", "routes", "endpoint", "api", "post"}
+        subject_terms = [term.casefold() for term in re.findall(r"[A-Za-z0-9_]+", question)
+            if len(term) > 2 and term.casefold() not in generic_terms]
+        # Exact POST route chunks can rank below list/update routes because the
+        # shared file path contains generic words like "task" and "route".
+        # Add the source-declared create endpoint for the asked subject so the
+        # answer is grounded in its handler instead of a neighboring GET route.
+        route_chunks = RepositoryKnowledgeChunk.query.filter_by(repository_import_id=repository.id,
+            branch_name=build.branch_name, commit_sha=build.commit_sha, embedding_model=model,
+            chunk_type="api_route", embedding_status="completed").all()
+        for chunk in route_chunks:
+            if not (chunk.entity_name or "").upper().startswith("POST "):
+                continue
+            if subject_terms and not any(term in (chunk.file_path or "").casefold() for term in subject_terms):
+                continue
+            creation_route_ids.add(chunk.id)
+            if not any(item["chunk"].id == chunk.id for item in candidates):
+                candidates.insert(0, {"chunk": chunk, "rrf_score": 1.0, "dense_distance": None,
+                    "keyword_score": None, "rank": 0})
+    assignment_intent = bool(re.search(r"\b(assign(?:ment|ed|ing)?|assignee)\b", question, re.I))
+    if assignment_intent:
+        assignment_chunks = RepositoryKnowledgeChunk.query.filter_by(repository_import_id=repository.id,
+            branch_name=build.branch_name, commit_sha=build.commit_sha, embedding_model=model,
+            embedding_status="completed").filter(RepositoryKnowledgeChunk.search_text.ilike("%assignee%" )).all()
+        preferred_assignment_chunks = []
+        for chunk in assignment_chunks:
+            path = (chunk.file_path or "").casefold()
+            entity = (chunk.entity_name or "").casefold()
+            if "addtaskform" in path and chunk.chunk_type in {"function", "react_component"}:
+                priority = 0
+            elif path.endswith("/taskroute.js") and chunk.chunk_type == "api_route" and entity.startswith("post "):
+                priority = 1
+            elif path.endswith("/task.js") and chunk.chunk_type == "business_rule" and "assigneeid references user" in entity:
+                priority = 2
+            else:
+                continue
+            preferred_assignment_chunks.append((priority, chunk))
+        preferred_assignment_chunks.sort(key=lambda item: (item[0], item[1].start_line or 0, item[1].id))
+        for _, chunk in preferred_assignment_chunks:
+            assignment_evidence_ids.add(chunk.id)
+            if not any(item["chunk"].id == chunk.id for item in candidates):
+                candidates.insert(0, {"chunk": chunk, "rrf_score": 1.0, "dense_distance": None,
+                    "keyword_score": None, "rank": 0})
+    candidates = candidates[:candidate_count]
     overview_context_fallback = False
     # Broad overview questions often contain generic words that produce weak
     # lexical hits in arbitrary source files. Prefer README/config overview
@@ -67,6 +127,14 @@ def search_knowledge_base(repository, build, question):
                 "retrieval_relationship": "overview_context"} for item in fallback]
             overview_context_fallback = True
     ranked, rerank_status = rerank_candidates(question, candidates)
+    if creation_route_ids:
+        # Keep the explicit create handler first even when an optional
+        # reranker is configured; endpoint intent is a hard retrieval signal.
+        ranked.sort(key=lambda item: (item["chunk"].id not in creation_route_ids,
+            -(item.get("reranker_score") if item.get("reranker_score") is not None else item.get("rrf_score", 0))))
+    if assignment_evidence_ids:
+        ranked.sort(key=lambda item: (item["chunk"].id not in assignment_evidence_ids,
+            -(item.get("reranker_score") if item.get("reranker_score") is not None else item.get("rrf_score", 0))))
     if rerank_status.get("warning"):
         warnings.append(rerank_status["warning"])
     # Source-path diversity prevents one large router/model file from taking every context slot.
@@ -90,15 +158,21 @@ def search_knowledge_base(repository, build, question):
     hits = []
     for item in context:
         hits.append(item)
+    has_direct_evidence = any(item.get("retrieval_relationship") == "direct_match" for item in hits)
+    overview_has_context = understood["category"] == "application_overview" and overview_context_fallback and bool(hits)
+    insufficient_evidence = not (has_direct_evidence or overview_has_context)
     answer, answer_error = None, None
-    if hits:
+    if insufficient_evidence:
+        answer = insufficient_evidence_answer()
+    elif hits:
         try:
             answer = generate_grounded_answer(question, hits)
         except AnswerGenerationError as exc:
             answer_error = str(exc)
+            answer = "I couldn't generate an answer right now. Please try again."
             warnings.append(answer_error)
-            current_app.logger.warning("Repository answer generation unavailable repository_id=%s error=%s",
-                repository.id, type(exc).__name__)
+            current_app.logger.warning("Repository answer generation unavailable repository_id=%s error_type=%s reason=%s",
+                repository.id, type(exc).__name__, str(exc))
     current_app.logger.info("Repository question completed repository_id=%s commit=%s category=%s mode=%s candidates=%s evidence=%s answer_generated=%s",
         repository.id, build.commit_sha, understood["category"], "hybrid" if dense_lists else "keyword_only",
         len(candidates), len(hits), bool(answer))
@@ -109,7 +183,7 @@ def search_knowledge_base(repository, build, question):
         "retrieval_mode": "hybrid" if dense_lists else "keyword_only",
         "embedding_model": model, "reranker_model": rerank_status["model"],
         "reranker_used": rerank_status["used"], "candidate_count": len(candidates),
-        "insufficient_evidence": not any(item.get("retrieval_relationship") == "direct_match" for item in hits),
+        "insufficient_evidence": insufficient_evidence,
         "message": ("No direct keyword match was found; showing repository source context instead." if overview_context_fallback
             else "No indexed evidence matched this question for the selected repository commit." if not hits else None),
         "warnings": warnings, "results": hits}

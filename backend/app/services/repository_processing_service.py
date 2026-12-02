@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from ..extensions import db
 from ..models import (CodeEntity, FunctionalAnalysis, KnowledgeBaseBuild, RepositoryAnalysis, RepositoryImport,
                       RepositoryKnowledgeChunk, RepositoryProcessingRun)
-from .embedding_service import embedding_is_configured
+from .embedding_service import embedding_is_configured, ollama_connection_status
 from .functional_analysis_service import latest_functional_analysis, start_functional_analysis
 from .knowledge_base_service import latest_build, start_knowledge_build
 from .repository_analysis_service import start_repository_analysis
@@ -243,8 +243,12 @@ def _run_knowledge_build(app, run, token):
     actual_dimensions = database_vector_dimensions()
     if dimensions != actual_dimensions or dimensions != int(config["RAG_VECTOR_DIMENSIONS"]):
         raise ProcessingStageError("knowledge_base", f"Knowledge indexing needs a {dimensions}-dimension database column, but PostgreSQL has {actual_dimensions}. Apply the pending embedding migration, then retry.")
-    if config.get("RAG_EMBEDDING_PROVIDER") == "gemini" and not embedding_is_configured():
-        raise ProcessingStageError("knowledge_base", "Gemini embeddings are not configured. Add GEMINI_API_KEY to the backend environment, restart Flask, then retry.")
+    if config.get("RAG_EMBEDDING_PROVIDER") == "ollama" and not embedding_is_configured():
+        raise ProcessingStageError("knowledge_base", "Ollama embeddings are not configured. Set OLLAMA_BASE_URL and RAG_EMBEDDING_MODEL in the backend environment, then restart Flask.")
+    if config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
+        ollama = ollama_connection_status()
+        if not ollama["connected"] or not ollama["model_available"] or not ollama["answer_model_available"]:
+            raise ProcessingStageError("knowledge_base", ollama["message"] or "The required Ollama models are unavailable.")
     existing = latest_build(run.repository_import_id, run.commit_sha)
     if (existing and existing.embedding_model == config["RAG_EMBEDDING_MODEL"]
             and existing.embedding_dimensions == dimensions and _build_ready(existing)):
@@ -288,7 +292,7 @@ def _run_knowledge_build(app, run, token):
     def start():
         start_knowledge_build(app, build_id)
 
-    return _poll(run.id, token, "knowledge_base", read, start, message="Building the Gemini knowledge index")
+    return _poll(run.id, token, "knowledge_base", read, start, message="Building the Ollama knowledge index")
 
 
 def _claim_worker(run_id, token):

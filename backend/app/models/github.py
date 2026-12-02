@@ -659,7 +659,7 @@ class RepositoryKnowledgeChunk(db.Model):
     end_line = db.Column(db.Integer, nullable=True)
     content_hash = db.Column(db.String(64), nullable=False)
     embedding_model = db.Column(db.String(200), nullable=False)
-    embedding = db.Column(EmbeddingVector(3072), nullable=True)
+    embedding = db.Column(EmbeddingVector(1024), nullable=True)
     embedding_status = db.Column(db.String(24), nullable=False, default="pending")
     original_content = db.Column(db.Text, nullable=False)
     search_text = db.Column(db.Text, nullable=False)

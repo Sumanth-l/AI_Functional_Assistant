@@ -2,8 +2,12 @@ import pytest
 import requests
 
 from app.models import RepositoryKnowledgeChunk
-from app.extensions import db
-from app.services.embedding_service import ModelProviderError, embed_texts, embedding_is_configured
+from app.services.embedding_service import (ModelProviderError, embed_query, embed_texts,
+    embedding_is_configured, ollama_connection_status)
+
+
+DIMENSIONS = 1024
+MODEL = "qwen3-embedding:0.6b"
 
 
 class FakeResponse:
@@ -11,6 +15,7 @@ class FakeResponse:
         self.status_code = status_code
         self._payload = payload or {}
         self.headers = headers or {}
+        self.ok = status_code < 400
 
     def json(self):
         return self._payload
@@ -20,265 +25,142 @@ class FakeResponse:
             raise requests.HTTPError(response=self)
 
 
-def gemini_config(app):
-    app.config.update(RAG_EMBEDDING_PROVIDER="gemini", RAG_EMBEDDING_MODEL="gemini-embedding-001",
-        RAG_EMBEDDING_DIMENSIONS=3072, RAG_VECTOR_DIMENSIONS=3072,
-        GEMINI_API_KEY="test-key-never-real", RAG_EMBEDDING_TIMEOUT_SECONDS=5,
-        RAG_EMBEDDING_MAX_RETRIES=2, RAG_EMBEDDING_RETRY_BASE_SECONDS=0,
-        RAG_EMBEDDING_RETRY_MAX_SECONDS=1, RAG_EMBEDDING_MIN_REQUEST_INTERVAL_SECONDS=0)
+def ollama_config(app):
+    app.config.update(RAG_EMBEDDING_PROVIDER="ollama", RAG_EMBEDDING_MODEL=MODEL,
+        RAG_EMBEDDING_DIMENSIONS=DIMENSIONS, RAG_VECTOR_DIMENSIONS=DIMENSIONS,
+        OLLAMA_BASE_URL="http://ollama.test:11434", OLLAMA_CHAT_MODEL="qwen3:4b",
+        RAG_EMBEDDING_TIMEOUT_SECONDS=3, RAG_EMBEDDING_MIN_REQUEST_INTERVAL_SECONDS=0,
+        RAG_EMBEDDING_MAX_INPUT_TOKENS=1800, RAG_EMBEDDING_BATCH_SIZE=16,
+        RAG_EMBEDDING_MAX_BATCH_TOKENS=12000)
 
 
-def test_gemini_document_request_uses_native_endpoint_and_validates_values(app, monkeypatch):
+def test_ollama_document_embedding_uses_batch_api_and_validates_values(app, monkeypatch):
     with app.app_context():
-        gemini_config(app)
+        ollama_config(app)
         captured = {}
-        vector = [0.25] * 3072
+        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda url, **kwargs:
+            captured.update(url=url, **kwargs) or FakeResponse(payload={"embeddings": [[0.25] * DIMENSIONS]}))
 
-        def post(url, **kwargs):
-            captured.update(url=url, **kwargs)
-            return FakeResponse(payload={"embedding": {"values": vector}})
+        vectors = embed_texts(["source chunk"], input_type="document")
 
-        monkeypatch.setattr("app.services.embedding_service.requests.post", post)
-        result = embed_texts(["file content"], input_type="document")
-
-        assert result == [vector]
-        assert captured["url"].endswith("/models/gemini-embedding-001:embedContent")
-        assert captured["headers"]["x-goog-api-key"] == "test-key-never-real"
-        assert captured["json"]["taskType"] == "RETRIEVAL_DOCUMENT"
-        assert captured["json"]["outputDimensionality"] == 3072
-        assert captured["json"]["content"]["parts"][0]["text"] == "file content"
+        assert captured["url"] == "http://ollama.test:11434/api/embed"
+        assert captured["json"] == {"model": MODEL, "input": ["source chunk"],
+            "dimensions": DIMENSIONS, "truncate": False}
+        assert captured["timeout"] == 3
+        assert vectors == [[0.25] * DIMENSIONS]
 
 
-def test_gemini_query_uses_retrieval_query_task_type(app, monkeypatch):
+def test_ollama_query_embedding_uses_same_model_and_validates_response(app, monkeypatch):
     with app.app_context():
-        gemini_config(app)
+        ollama_config(app)
         captured = {}
-        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda url, **kwargs: (
-            captured.update(url=url, **kwargs) or FakeResponse(payload={"embedding": {"values": [1.0] * 3072}})))
-        embed_texts(["find task assignment"], input_type="query")
-        assert captured["json"]["taskType"] == "RETRIEVAL_QUERY"
+        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda url, **kwargs:
+            captured.update(url=url, **kwargs) or FakeResponse(payload={"embeddings": [[0.5] * DIMENSIONS]}))
+        vector = embed_query("how does login work?")
+        assert captured["json"]["model"] == MODEL
+        assert captured["json"]["input"] == ["how does login work?"]
+        assert len(vector) == DIMENSIONS
 
 
-def test_gemini_batch_request_returns_one_vector_per_input(app, monkeypatch):
+def test_ollama_batches_multiple_texts_and_splits_by_configured_limit(app, monkeypatch):
     with app.app_context():
-        gemini_config(app)
-        captured = {}
-        vectors = [[float(index)] * 3072 for index in (1, 2)]
-
-        def post(url, **kwargs):
-            captured.update(url=url, **kwargs)
-            return FakeResponse(payload={"embeddings": [{"values": row} for row in vectors]})
-
-        monkeypatch.setattr("app.services.embedding_service.requests.post", post)
-        result = embed_texts(["first", "second"], input_type="document")
-        assert result == vectors
-        assert captured["url"].endswith(":batchEmbedContents")
-        assert len(captured["json"]["requests"]) == 2
-        assert all(item["taskType"] == "RETRIEVAL_DOCUMENT" for item in captured["json"]["requests"])
-        assert [item["content"]["parts"][0]["text"] for item in captured["json"]["requests"]] == ["first", "second"]
-
-
-def test_gemini_splits_batches_by_configured_item_and_token_limits(app, monkeypatch):
-    with app.app_context():
-        gemini_config(app)
-        app.config.update(RAG_EMBEDDING_BATCH_SIZE=2, RAG_EMBEDDING_MAX_BATCH_TOKENS=100)
-        batch_sizes = []
-
-        def post(_url, **kwargs):
-            payload = kwargs["json"]
-            batch = payload.get("requests")
-            if batch is not None:
-                batch_sizes.append(len(batch))
-                return FakeResponse(payload={"embeddings": [{"values": [0.25] * 3072} for _ in batch]})
-            batch_sizes.append(1)
-            return FakeResponse(payload={"embedding": {"values": [0.25] * 3072}})
-
-        monkeypatch.setattr("app.services.embedding_service.requests.post", post)
-        result = embed_texts(["first", "second", "third"])
-        assert len(result) == 3
-        assert batch_sizes == [2, 1]
-
-
-def test_gemini_rejects_oversized_single_input_before_api_call(app, monkeypatch):
-    with app.app_context():
-        gemini_config(app)
-        app.config["RAG_EMBEDDING_MAX_INPUT_TOKENS"] = 10
+        ollama_config(app)
+        app.config["RAG_EMBEDDING_BATCH_SIZE"] = 2
         calls = []
-        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda *a, **k: calls.append(1))
-        with pytest.raises(ModelProviderError, match="source chunk must be split"):
-            embed_texts(["identifier" * 20])
-        assert calls == []
+        def post(url, **kwargs):
+            texts = kwargs["json"]["input"]
+            calls.append(texts)
+            return FakeResponse(payload={"embeddings": [[float(i)] * DIMENSIONS for i, _ in enumerate(texts)]})
+        monkeypatch.setattr("app.services.embedding_service.requests.post", post)
 
+        vectors = embed_texts(["one", "two", "three"])
 
-def test_gemini_batch_rejects_missing_response_vectors(app, monkeypatch):
-    with app.app_context():
-        gemini_config(app)
-        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda *args, **kwargs: FakeResponse(
-            payload={"embeddings": [{"values": [0.1] * 3072}]}))
-        with pytest.raises(ModelProviderError, match="unexpected number"):
-            embed_texts(["first", "second"])
+        assert calls == [["one", "two"], ["three"]]
+        assert len(vectors) == 3
+        assert all(len(vector) == DIMENSIONS for vector in vectors)
 
 
 @pytest.mark.parametrize("payload", [
-    {"embedding": {"values": [1.0]}},
-    {"embedding": {"values": [float("nan")] * 3072}},
-    {"embedding": {"values": ["bad"] * 3072}},
+    {"embeddings": [[0.1] * (DIMENSIONS - 1)]},
+    {"embeddings": [[float("nan")] * DIMENSIONS]},
+    {"embeddings": [["invalid"] * DIMENSIONS]},
+    {"embeddings": []},
+    {"not_embeddings": []},
 ])
-def test_gemini_rejects_invalid_dimensions_or_non_finite_values(app, monkeypatch, payload):
+def test_ollama_rejects_invalid_embedding_responses(app, monkeypatch, payload):
     with app.app_context():
-        gemini_config(app)
-        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda *args, **kwargs: FakeResponse(payload=payload))
+        ollama_config(app)
+        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda *a, **k: FakeResponse(payload=payload))
         with pytest.raises(ModelProviderError):
-            embed_texts(["doc"])
+            embed_texts(["a source chunk"])
 
 
-def test_gemini_retries_rate_limit_and_respects_retry_after(app, monkeypatch):
+def test_ollama_connection_failure_is_actionable(app, monkeypatch):
     with app.app_context():
-        gemini_config(app)
-        responses = iter([FakeResponse(429, {"error": {"message": "quota"}}, {"Retry-After": "0"}),
-            FakeResponse(payload={"embedding": {"values": [0.5] * 3072}})])
-        calls, sleeps = [], []
-        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda *args, **kwargs: (calls.append(1), next(responses))[1])
-        monkeypatch.setattr("app.services.embedding_service.time.sleep", sleeps.append)
-        embed_texts(["doc"])
-        assert len(calls) == 2
-        assert sleeps == [0.0]
+        ollama_config(app)
+        def fail(*_args, **_kwargs):
+            raise requests.ConnectionError("connection refused")
+        monkeypatch.setattr("app.services.embedding_service.requests.post", fail)
+        with pytest.raises(ModelProviderError, match="Start Ollama"):
+            embed_texts(["source"])
 
 
-def test_gemini_honors_retry_info_even_when_local_delay_cap_is_lower(app, monkeypatch):
+def test_ollama_missing_embedding_model_returns_pull_command(app, monkeypatch):
     with app.app_context():
-        gemini_config(app)
-        responses = iter([
-            FakeResponse(429, {"error": {"details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "45s"}]}}),
-            FakeResponse(payload={"embedding": {"values": [0.5] * 3072}}),
-        ])
-        sleeps = []
-        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda *args, **kwargs: next(responses))
-        monkeypatch.setattr("app.services.embedding_service.time.sleep", sleeps.append)
-
-        embed_texts(["doc"])
-
-        assert sleeps == [45.0]
+        ollama_config(app)
+        response = FakeResponse(404, {"error": f"model '{MODEL}' not found, try pulling it first"})
+        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda *a, **k: response)
+        with pytest.raises(ModelProviderError, match="ollama pull qwen3-embedding:0.6b"):
+            embed_texts(["source"])
 
 
-def test_gemini_uses_jittered_exponential_backoff_when_429_has_no_retry_hint(app, monkeypatch):
+def test_ollama_status_reports_server_and_both_required_models(app, monkeypatch):
     with app.app_context():
-        gemini_config(app)
-        app.config["RAG_EMBEDDING_MAX_RETRIES"] = 1
-        responses = iter([FakeResponse(429), FakeResponse(payload={"embedding": {"values": [0.5] * 3072}})])
-        sleeps = []
-        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda *args, **kwargs: next(responses))
-        monkeypatch.setattr("app.services.embedding_service.time.sleep", sleeps.append)
-
-        embed_texts(["doc"])
-
-        assert len(sleeps) == 1
-        assert 0.05 <= sleeps[0] <= 0.1
+        ollama_config(app)
+        monkeypatch.setattr("app.services.embedding_service.requests.get", lambda *a, **k: FakeResponse(payload={
+            "models": [{"name": MODEL}, {"name": "qwen3:4b"}]}))
+        status = ollama_connection_status(force_refresh=True)
+        assert status["connected"] is True
+        assert status["model_available"] is True
+        assert status["answer_model_available"] is True
+        assert status["message"] is None
 
 
-def test_gemini_daily_quota_error_stops_without_repeated_retries(app, monkeypatch):
+def test_ollama_status_reports_missing_models_without_exposing_configuration(app, monkeypatch):
     with app.app_context():
-        gemini_config(app)
-        calls = []
-        payload = {"error": {"details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
-            "violations": [{"quotaId": "EmbedContentRequestsPerDayPerProject"}]}]}}
-        monkeypatch.setattr("app.services.embedding_service.requests.post",
-            lambda *args, **kwargs: (calls.append(1), FakeResponse(429, payload))[1])
-        monkeypatch.setattr("app.services.embedding_service.time.sleep", lambda _: pytest.fail("daily quota should not retry"))
-
-        with pytest.raises(ModelProviderError, match="daily embedding quota"):
-            embed_texts(["doc"])
-        assert len(calls) == 1
+        ollama_config(app)
+        monkeypatch.setattr("app.services.embedding_service.requests.get", lambda *a, **k: FakeResponse(payload={"models": []}))
+        status = ollama_connection_status(force_refresh=True)
+        assert status["connected"] is True
+        assert not status["model_available"]
+        assert not status["answer_model_available"]
+        assert MODEL in status["message"]
+        assert "ollama pull" in status["message"]
 
 
-def test_gemini_stops_after_configured_maximum_429_retries(app, monkeypatch):
+def test_ollama_status_handles_unreachable_server(app, monkeypatch):
     with app.app_context():
-        gemini_config(app)
-        app.config["RAG_EMBEDDING_MAX_RETRIES"] = 2
-        calls = []
-        monkeypatch.setattr("app.services.embedding_service.requests.post",
-            lambda *a, **k: (calls.append(1), FakeResponse(429, headers={"Retry-After": "0"}))[1])
-        monkeypatch.setattr("app.services.embedding_service.time.sleep", lambda _delay: None)
-        with pytest.raises(ModelProviderError, match="rate limit persisted") as error:
-            embed_texts(["doc"])
-        assert error.value.rate_limited is True
-        assert len(calls) == 3
+        ollama_config(app)
+        monkeypatch.setattr("app.services.embedding_service.requests.get", lambda *a, **k: (_ for _ in ()).throw(requests.ConnectionError()))
+        assert ollama_connection_status(force_refresh=True)["connected"] is False
 
 
-def test_invalid_gemini_api_key_error_is_not_retried(app, monkeypatch):
+def test_provider_selection_and_database_dimension_validation(app, monkeypatch):
     with app.app_context():
-        gemini_config(app)
-        calls = []
-        monkeypatch.setattr("app.services.embedding_service.requests.post",
-            lambda *a, **k: (calls.append(1), FakeResponse(401))[1])
-        with pytest.raises(ModelProviderError, match="configured API credentials"):
-            embed_texts(["doc"])
-        assert len(calls) == 1
-
-
-def test_gemini_retries_timeout_and_does_not_retry_bad_request(app, monkeypatch):
-    with app.app_context():
-        gemini_config(app)
-        calls = []
-
-        def timeout_then_ok(*args, **kwargs):
-            calls.append(1)
-            if len(calls) == 1:
-                raise requests.Timeout()
-            return FakeResponse(payload={"embedding": {"values": [0.2] * 3072}})
-
-        monkeypatch.setattr("app.services.embedding_service.requests.post", timeout_then_ok)
-        monkeypatch.setattr("app.services.embedding_service.time.sleep", lambda _: None)
-        embed_texts(["doc"])
-        assert len(calls) == 2
-
-        calls.clear()
-        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda *args, **kwargs: (calls.append(1), FakeResponse(400))[1])
-        with pytest.raises(ModelProviderError, match="HTTP 400"):
-            embed_texts(["doc"])
-        assert len(calls) == 1
-
-
-def test_provider_selection_and_database_dimensions(app):
-    with app.app_context():
-        gemini_config(app)
+        ollama_config(app)
         assert embedding_is_configured()
-        assert RepositoryKnowledgeChunk.embedding.type.dimensions == 3072
-        app.config["GEMINI_API_KEY"] = ""
-        assert not embedding_is_configured()
-        with pytest.raises(ModelProviderError, match="GEMINI_API_KEY"):
-            embed_texts(["doc"])
-
-
-def test_database_vector_type_rejects_wrong_dimensions(app):
-    with app.app_context():
-        vector_type = RepositoryKnowledgeChunk.embedding.type
-        assert vector_type.dimensions == 3072
-        with pytest.raises(ValueError, match="Expected an embedding with 3072 dimensions"):
-            vector_type.process_bind_param([0.0] * 3071, db.engine.dialect)
-
-
-def test_openai_compatible_qwen_path_remains_supported(app, monkeypatch):
-    with app.app_context():
-        app.config.update(RAG_EMBEDDING_PROVIDER="openai_compatible", RAG_EMBEDDING_MODEL="Qwen3-Embedding-4B",
-            RAG_EMBEDDING_DIMENSIONS=3072, RAG_VECTOR_DIMENSIONS=3072,
-            RAG_EMBEDDING_BASE_URL="http://mock-inference/v1", RAG_EMBEDDING_API_KEY="test-qwen-key")
-        captured = {}
-
-        def post(url, **kwargs):
-            captured.update(url=url, **kwargs)
-            return FakeResponse(payload={"data": [{"index": 0, "embedding": [0.1] * 3072}]})
-
-        monkeypatch.setattr("app.services.embedding_service.requests.post", post)
-        assert len(embed_texts(["source"], input_type="document")[0]) == 3072
-        assert captured["url"] == "http://mock-inference/v1/embeddings"
-        assert captured["headers"]["Authorization"] == "Bearer test-qwen-key"
-        assert "Passage: source" in captured["json"]["input"][0]
-
-
-def test_configured_dimensions_must_match_database_schema(app):
-    with app.app_context():
-        gemini_config(app)
-        app.config["RAG_EMBEDDING_DIMENSIONS"] = 2560
+        assert RepositoryKnowledgeChunk.embedding.type.dimensions == DIMENSIONS
+        app.config["RAG_VECTOR_DIMENSIONS"] = 768
         with pytest.raises(ModelProviderError, match="do not match the database vector column"):
-            embed_texts(["doc"])
+            embed_texts(["source"])
+
+
+def test_openai_compatible_provider_remains_available(app, monkeypatch):
+    with app.app_context():
+        app.config.update(RAG_EMBEDDING_PROVIDER="openai_compatible", RAG_EMBEDDING_MODEL="local-model",
+            RAG_EMBEDDING_DIMENSIONS=DIMENSIONS, RAG_VECTOR_DIMENSIONS=DIMENSIONS,
+            RAG_EMBEDDING_BASE_URL="http://mock-inference/v1")
+        monkeypatch.setattr("app.services.embedding_service.requests.post", lambda *a, **k: FakeResponse(payload={
+            "data": [{"index": 0, "embedding": [0.2] * DIMENSIONS}]}))
+        vectors = embed_texts(["source"])
+        assert len(vectors[0]) == DIMENSIONS

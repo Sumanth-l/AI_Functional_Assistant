@@ -100,8 +100,8 @@ def test_search_is_blocked_until_the_repository_pipeline_is_ready(client):
     user, headers = make_user(client)
     repository, _ = make_ingested_repository(user)
     build = KnowledgeBaseBuild(repository_import_id=repository.id, project_id=None, created_by_user_id=user.id,
-        branch_name="main", commit_sha="rag-commit", version=1, embedding_model="Qwen3-Embedding-4B",
-        embedding_dimensions=3072, reranker_model="Qwen3-Reranker-4B", status="waiting_for_provider",
+        branch_name="main", commit_sha="rag-commit", version=1, embedding_model="qwen3-embedding:0.6b",
+        embedding_dimensions=1024, reranker_model="Qwen3-Reranker-4B", status="waiting_for_provider",
         stage="waiting_for_embedding_provider")
     db.session.add(build)
     db.session.flush()
@@ -109,7 +109,7 @@ def test_search_is_blocked_until_the_repository_pipeline_is_ready(client):
     chunk = RepositoryKnowledgeChunk(build_id=build.id, repository_import_id=repository.id, project_id=None,
         branch_name="main", commit_sha="rag-commit", file_path="server/routes/taskRoute.js", chunk_type="api_route",
         entity_name="DELETE /api/tasks/:id", module_id=None, content_hash=hashlib.sha256(content.encode()).hexdigest(),
-        embedding_model="Qwen3-Embedding-4B", embedding_status="pending", original_content=content,
+        embedding_model="qwen3-embedding:0.6b", embedding_status="pending", original_content=content,
         search_text=f"server/routes/taskRoute.js DELETE api tasks task findByIdAndDelete {content}",
         start_line=78, end_line=78, metadata_json={})
     db.session.add(chunk)
@@ -125,11 +125,14 @@ def test_search_is_blocked_until_the_repository_pipeline_is_ready(client):
 def test_hybrid_search_reranks_candidates_and_preserves_source_metadata(client, app, monkeypatch):
     user, headers = make_user(client, "hybrid-rag@example.com")
     repository, _ = make_ingested_repository(user)
-    app.config["RAG_EMBEDDING_BASE_URL"] = "http://mock-inference/v1"
-    app.config["RAG_EMBEDDING_DIMENSIONS"] = 3072
-    vector = [1.0] + [0.0] * 3071
+    app.config.update(RAG_EMBEDDING_PROVIDER="ollama", RAG_EMBEDDING_MODEL="qwen3-embedding:0.6b",
+        OLLAMA_BASE_URL="http://ollama.test:11434", OLLAMA_CHAT_MODEL="qwen3:4b",
+        RAG_EMBEDDING_DIMENSIONS=1024, RAG_VECTOR_DIMENSIONS=1024)
+    monkeypatch.setattr("app.routes.knowledge_routes.ollama_connection_status", lambda: {
+        "connected": True, "model_available": True, "answer_model_available": True, "message": None})
+    vector = [1.0] + [0.0] * 1023
     build = KnowledgeBaseBuild(repository_import_id=repository.id, branch_name="main", commit_sha="rag-commit",
-        version=1, embedding_model="Qwen3-Embedding-4B", embedding_dimensions=3072,
+        version=1, embedding_model="qwen3-embedding:0.6b", embedding_dimensions=1024,
         reranker_model="Qwen3-Reranker-4B", status="completed")
     db.session.add(build)
     db.session.add(RepositoryProcessingRun(repository_import_id=repository.id, commit_sha="rag-commit",
@@ -139,7 +142,7 @@ def test_hybrid_search_reranks_candidates_and_preserves_source_metadata(client, 
     chunk = RepositoryKnowledgeChunk(build_id=build.id, repository_import_id=repository.id,
         branch_name="main", commit_sha="rag-commit", file_path="server/routes/taskRoute.js",
         chunk_type="api_route", entity_name="DELETE /api/tasks/:id", start_line=78, end_line=79,
-        content_hash=hashlib.sha256(content.encode()).hexdigest(), embedding_model="Qwen3-Embedding-4B",
+        content_hash=hashlib.sha256(content.encode()).hexdigest(), embedding_model="qwen3-embedding:0.6b",
         embedding=vector, embedding_status="completed", original_content=content,
         search_text="delete task route findByIdAndDelete", metadata_json={})
     db.session.add(chunk)
@@ -172,7 +175,7 @@ def test_knowledge_base_routes_enforce_auth_and_repository_ownership(client):
     assert client.get(f"/api/repositories/{repository.id}/knowledge-base/status", headers=other_headers).status_code == 404
     response = client.get(f"/api/repositories/{repository.id}/knowledge-base/status", headers=headers)
     assert response.status_code == 200
-    assert response.json["statistics"]["embedding_model"] == "Qwen3-Embedding-4B"
+    assert response.json["statistics"]["embedding_model"] == "qwen3-embedding:0.6b"
 
 
 def test_build_route_requires_technical_analysis_and_starts_scoped_indexing(client, monkeypatch):
@@ -185,7 +188,7 @@ def test_build_route_requires_technical_analysis_and_starts_scoped_indexing(clie
     assert response.status_code == 202
     build = KnowledgeBaseBuild.query.one()
     assert build.commit_sha == "rag-commit"
-    assert build.embedding_model == "Qwen3-Embedding-4B"
+    assert build.embedding_model == "qwen3-embedding:0.6b"
     assert starts == [build.id]
 
 
@@ -215,12 +218,12 @@ def test_partial_rate_limit_resumes_after_restart_without_regenerating_saved_vec
         db.session.add_all([*files, functional])
         build = KnowledgeBaseBuild(repository_import_id=repository.id, created_by_user_id=user.id,
             technical_analysis_id=technical.id, functional_analysis_id=functional.id, branch_name="main",
-            commit_sha="rag-commit", version=1, embedding_model="gemini-embedding-001", embedding_dimensions=3072,
+            commit_sha="rag-commit", version=1, embedding_model="qwen3-embedding:0.6b", embedding_dimensions=1024,
             reranker_model="Qwen3-Reranker-4B", status="queued", stage="queued")
         db.session.add(build)
         db.session.commit()
-        app.config.update(RAG_EMBEDDING_PROVIDER="gemini", RAG_EMBEDDING_MODEL="gemini-embedding-001",
-            RAG_EMBEDDING_DIMENSIONS=3072, RAG_VECTOR_DIMENSIONS=3072, GEMINI_API_KEY="test-only",
+        app.config.update(RAG_EMBEDDING_PROVIDER="ollama", RAG_EMBEDDING_MODEL="qwen3-embedding:0.6b",
+            RAG_EMBEDDING_DIMENSIONS=1024, RAG_VECTOR_DIMENSIONS=1024,
             RAG_EMBEDDING_BATCH_SIZE=1, RAG_EMBEDDING_MIN_REQUEST_INTERVAL_SECONDS=0)
         candidates = []
         for index in range(2):
@@ -232,7 +235,7 @@ def test_partial_rate_limit_resumes_after_restart_without_regenerating_saved_vec
         monkeypatch.setattr("app.services.knowledge_base_service.build_chunk_candidates",
             lambda *args, **kwargs: {"chunks": candidates, "source_count": 2, "functional_count": 0, "skipped_secret_files": 0})
         calls = []
-        vector = [0.1] * 3072
+        vector = [0.1] * 1024
 
         def first_attempt(texts, **_kwargs):
             calls.append(texts[0])
@@ -280,7 +283,7 @@ def test_database_build_claim_prevents_two_workers_from_claiming_same_build(app)
         repository, _ = make_ingested_repository(user)
         build = KnowledgeBaseBuild(repository_import_id=repository.id, created_by_user_id=user.id,
             branch_name="main", commit_sha="rag-commit", version=1,
-            embedding_model="gemini-embedding-001", embedding_dimensions=3072,
+            embedding_model="qwen3-embedding:0.6b", embedding_dimensions=1024,
             reranker_model="Qwen3-Reranker-4B", status="queued")
         db.session.add(build)
         db.session.commit()

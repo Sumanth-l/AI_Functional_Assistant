@@ -4,7 +4,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..extensions import db
 from ..models import KnowledgeBaseBuild, RepositoryAnalysis, RepositoryImport, RepositoryKnowledgeChunk, RepositoryProcessingRun
-from ..services.embedding_service import ModelProviderError
+from ..services.embedding_service import ModelProviderError, ollama_connection_status
 from ..services.knowledge_base_service import (ACTIVE_BUILD_STATES, knowledge_base_statistics, latest_build,
     resume_if_worker_lease_expired, start_knowledge_build)
 from ..services.hybrid_retrieval_service import search_knowledge_base
@@ -101,6 +101,10 @@ def search_repository_knowledge(repository_id):
     column_dimensions = database_vector_dimensions()
     if configured_dimensions != column_dimensions:
         return jsonify(status="error", message=f"Embedding dimensions ({configured_dimensions}) do not match the database vector column ({column_dimensions}). Apply the pending embedding-dimension migration before semantic search."), 503
+    if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
+        ollama = ollama_connection_status()
+        if not ollama["connected"] or not ollama["model_available"] or not ollama["answer_model_available"]:
+            return jsonify(status="error", message=ollama["message"] or "The required Ollama models are unavailable."), 503
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return jsonify(status="error", message="A JSON object containing a question is required."), 400

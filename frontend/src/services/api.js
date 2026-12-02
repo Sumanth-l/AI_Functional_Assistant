@@ -42,7 +42,9 @@ api.interceptors.response.use(
       clearAccessToken();
       window.dispatchEvent(new Event('auth:unauthorized'));
     }
-    if (!error.response) {
+    if (error.code === 'ECONNABORTED' && /\/repositories\/\d+\/search(?:\?|$)/.test(error.config?.url || '')) {
+      error.userMessage = 'Repository search timed out. Check that Ollama is responding, then retry.';
+    } else if (!error.response) {
       error.userMessage = 'Unable to reach the API. Check that the Flask server is running.';
     } else {
       error.userMessage = error.response.data?.message || `The API returned an error (${error.response.status}).`;

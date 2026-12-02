@@ -7,7 +7,7 @@ const STAGES = [
   { id: 'ingestion', label: 'Ingest source files' },
   { id: 'code_analysis', label: 'Analyze code structure' },
   { id: 'functional_analysis', label: 'Analyze application functionality' },
-  { id: 'knowledge_base', label: 'Build Gemini knowledge index' },
+  { id: 'knowledge_base', label: 'Build local Ollama knowledge index' },
 ];
 
 function stageMetric(stage) {
@@ -44,6 +44,7 @@ export default function RepositoryProcessingDashboard({ repository }) {
   const [question, setQuestion] = useState('');
   const [asking, setAsking] = useState(false);
   const [answerEvidence, setAnswerEvidence] = useState(null);
+  const [ollamaInfo, setOllamaInfo] = useState(null);
   const refreshInFlight = useRef(false);
 
   const refresh = useCallback(async ({ startIfMissing = false } = {}) => {
@@ -52,6 +53,9 @@ export default function RepositoryProcessingDashboard({ repository }) {
     try {
       const response = await getRepositoryProcessingStatus(repository.id);
       setProcessing(response.processing);
+      setOllamaInfo(response.ollama_connection ? { ...response.ollama_connection,
+        embedding_model: response.embedding_model, embedding_dimensions: response.embedding_dimensions,
+        answer_model: response.answer_model } : null);
       setError('');
       if (!response.processing && startIfMissing) {
         const run = await startRepositoryProcessing(repository.id);
@@ -93,8 +97,8 @@ export default function RepositoryProcessingDashboard({ repository }) {
     setAnswerEvidence(null);
     try {
       setAnswerEvidence(await searchRepositoryKnowledge(repository.id, question.trim()));
-    } catch (requestError) {
-      setError(requestError.userMessage || requestError.response?.data?.message || 'Repository search failed.');
+    } catch {
+      setError("I couldn't retrieve an answer right now. Please try again.");
     } finally {
       setAsking(false);
     }
@@ -112,6 +116,12 @@ export default function RepositoryProcessingDashboard({ repository }) {
     {error && <div className="repository-ingestion-error" role="alert"><AlertCircle size={15} />{error}
       <button type="button" className="text-button" onClick={() => refresh({ startIfMissing: true })}>Retry status check</button>
     </div>}
+    {ollamaInfo && <aside className={`ollama-connection ${ollamaInfo.connected && ollamaInfo.model_available && ollamaInfo.answer_model_available ? 'is-ready' : 'is-unavailable'}`} role="status">
+      <strong>Ollama {ollamaInfo.connected ? 'connected' : 'unavailable'}</strong>
+      <span>Embedding {ollamaInfo.embedding_model} ({ollamaInfo.embedding_dimensions}d) · Answer {ollamaInfo.answer_model}</span>
+      {ollamaInfo.connected && <small>Embedding model {ollamaInfo.model_available ? 'available' : 'missing'} · Answer model {ollamaInfo.answer_model_available ? 'available' : 'missing'}</small>}
+      {ollamaInfo.message && <small>{ollamaInfo.message}</small>}
+    </aside>}
     {loading && !processing ? <div className="project-state"><span className="loading-spinner" /> Loading processing status…</div> : <>
       {processing?.status === 'processing' && <p className="processing-current-stage" aria-live="polite">{current?.label || 'Preparing repository'}…</p>}
       <ol className="repository-processing-stepper">
@@ -143,17 +153,14 @@ export default function RepositoryProcessingDashboard({ repository }) {
             <button className="primary-button" type="submit" disabled={asking || !question.trim()}><Search size={14} />{asking ? 'Searching…' : 'Ask'}</button></div>
         </form>
         {answerEvidence && <section className="processing-evidence-results" aria-live="polite">
-          <strong>{answerEvidence.insufficient_evidence ? 'Insufficient evidence' : 'Answer'}</strong>
-          <span>{answerEvidence.retrieval_mode} retrieval · {answerEvidence.query_category?.replaceAll('_', ' ')}</span>
-          {answerEvidence.answer && <p className="repository-generated-answer">{answerEvidence.answer}</p>}
-          {!answerEvidence.answer && answerEvidence.answer_error && <p className="knowledge-provider-note">Evidence was found, but answer generation failed: {answerEvidence.answer_error}</p>}
-          {answerEvidence.message && <p>{answerEvidence.message}</p>}
-          {answerEvidence.warnings?.map((warning) => <p className="knowledge-provider-note" key={warning}>{warning}</p>)}
-          {!!answerEvidence.results?.length && <strong className="processing-evidence-heading">Supporting sources</strong>}
-          {answerEvidence.results?.map((item) => <article key={item.id}>
-            <code>{item.file_path || 'Functional evidence'}{item.start_line ? `:${item.start_line}${item.end_line > item.start_line ? `-${item.end_line}` : ''}` : ''}</code>
-            {item.entity_name && <strong>{item.entity_name}</strong>}<pre>{item.original_content}</pre>
-          </article>)}
+          <p className="repository-generated-answer">{answerEvidence.answer}</p>
+          {!!answerEvidence.results?.length && <details className="answer-evidence-details">
+            <summary>View supporting evidence</summary>
+            <div className="answer-evidence-sources">{answerEvidence.results.map((item) => <article key={item.id}>
+              <code>{item.file_path || 'Functional evidence'}{item.start_line ? `:${item.start_line}${item.end_line > item.start_line ? `-${item.end_line}` : ''}` : ''}</code>
+              {item.entity_name && <strong>{item.entity_name}</strong>}<pre>{item.original_content}</pre>
+            </article>)}</div>
+          </details>}
         </section>}
       </section>}
     </>}

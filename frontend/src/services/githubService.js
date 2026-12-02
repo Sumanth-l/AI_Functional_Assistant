@@ -138,7 +138,9 @@ export async function getRepositoryKnowledgeStatistics(repositoryId) {
 }
 
 export async function searchRepositoryKnowledge(repositoryId, question) {
-  const { data } = await api.post(`/repositories/${repositoryId}/search`, { question });
+  // Retrieval may call the local embedding model and Ollama chat generation.
+  // The shared API client has a short timeout for ordinary CRUD endpoints.
+  const { data } = await api.post(`/repositories/${repositoryId}/search`, { question }, { timeout: 300000 });
   return data;
 }
 

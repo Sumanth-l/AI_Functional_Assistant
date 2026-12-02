@@ -72,8 +72,8 @@ export default function RepositoryKnowledgeBasePanel({ repository, technicalAnal
     setError('');
     try {
       setSearchResult(await searchRepositoryKnowledge(repository.id, question.trim()));
-    } catch (requestError) {
-      setError(requestMessage(requestError));
+    } catch {
+      setError("I couldn't retrieve an answer right now. Please try again.");
       setSearchResult(null);
     } finally {
       setSearching(false);
@@ -120,14 +120,20 @@ export default function RepositoryKnowledgeBasePanel({ repository, technicalAnal
       <span><strong>{stats.embeddings_generated}</strong> embeddings</span><span><strong>{stats.failed_chunks}</strong> failed</span>
       <span><strong>{stats.pending_chunks || 0}</strong> pending</span>
       {!!stats.rate_limited_chunks && <span><strong>{stats.rate_limited_chunks}</strong> rate-limited</span>}
-      <span>Embedding <strong>{stats.embedding_provider === 'gemini' ? 'Gemini Embedding' : 'OpenAI-compatible provider'}</strong> · {stats.embedding_model} ({stats.embedding_dimensions}d)</span><span>Reranker <strong>{stats.reranker_model}</strong></span>
+      <span>Embedding <strong>{stats.embedding_provider === 'ollama' ? 'Ollama' : 'OpenAI-compatible provider'}</strong> · {stats.embedding_model} ({stats.embedding_dimensions}d)</span>
+      <span>Answer model <strong>{stats.answer_model}</strong></span><span>Reranker <strong>{stats.reranker_model}</strong></span>
       <span>Indexed commit <code>{stats.commit_sha?.slice(0, 12) || '—'}</code></span>
     </div>}
+    {stats?.embedding_provider === 'ollama' && stats.ollama_connection && <p className={stats.ollama_connection.connected && stats.ollama_connection.model_available ? 'knowledge-ollama-ready' : 'knowledge-provider-note'} role="status">
+      Ollama: <strong>{stats.ollama_connection.connected ? 'Connected' : 'Unavailable'}</strong>
+      {' · '}embedding model <strong>{stats.ollama_connection.model_available ? 'available' : 'not available'}</strong>
+      {stats.ollama_connection.message && <> · {stats.ollama_connection.message}</>}
+    </p>}
     {stats && !stats.embedding_provider_configured && build?.status !== 'waiting_for_provider' && <p className="knowledge-provider-note">
-      Embedding credentials are missing. {stats.embedding_provider === 'gemini' ? <>Configure <code>GEMINI_API_KEY</code> in the backend environment.</> : <>Configure the backend embedding endpoint and API key.</>} Keyword search remains available for saved chunks.
+      The embedding provider is not configured. {stats.embedding_provider === 'ollama' ? <>Set <code>OLLAMA_BASE_URL</code> and <code>RAG_EMBEDDING_MODEL</code> in the backend environment.</> : <>Configure the backend embedding endpoint and API key.</>} Keyword search remains available for saved chunks.
     </p>}
     {stats && !stats.reranker_provider_configured && <p className="knowledge-provider-note">
-      The Qwen reranker is not configured. Search results will use retrieval ranking without Qwen reranking.
+      The optional reranker is not configured. Search results will use retrieval ranking without reranking.
     </p>}
     {hasChunks && <>
       <form className="knowledge-search-form" onSubmit={submitSearch}>
@@ -136,18 +142,16 @@ export default function RepositoryKnowledgeBasePanel({ repository, technicalAnal
           <button className="primary-button" type="submit" disabled={searching || !question.trim()}><Search size={14} />{searching ? 'Searching…' : 'Search'}</button></div>
       </form>
       {searchResult && <section className="knowledge-results" aria-live="polite">
-        <div className="knowledge-result-summary"><strong>{searchResult.insufficient_evidence ? 'Insufficient evidence' : `${searchResult.results.length} evidence items`}</strong>
-          <span>{searchResult.query_category?.replaceAll('_', ' ')} · {searchResult.retrieval_mode} · {searchResult.reranker_used ? 'reranked' : 'RRF order'}</span></div>
-        {searchResult.message && <p>{searchResult.message}</p>}
-        {searchResult.warnings?.map((warning) => <p className="knowledge-provider-note" key={warning}>{warning}</p>)}
-        {searchResult.results.map((result, index) => <article className="knowledge-result-card" key={`${result.id}-${index}`}>
-          <div className="knowledge-result-top"><span>{result.chunk_type.replaceAll('_', ' ')}</span><span>RRF {result.rrf_score?.toFixed(4) || '—'}</span><span>Reranker {result.reranker_score == null ? 'not configured' : result.reranker_score.toFixed(4)}</span></div>
-          {result.entity_name && <h4>{result.entity_name}</h4>}
-          <div className="knowledge-source"><FileCode2 size={13} /><code>{result.file_path || 'Functional analysis evidence'}{result.start_line ? `:${result.start_line}${result.end_line > result.start_line ? `–${result.end_line}` : ''}` : ''}</code>
-            {result.start_line && <button type="button" onClick={() => inspectSource(result)}>Inspect source</button>}</div>
-          <pre>{result.original_content}</pre>
-          {result.retrieval_relationship !== 'direct_match' && <small>Context expansion: {result.retrieval_relationship.replaceAll('_', ' ')}</small>}
-        </article>)}
+        <p className="repository-generated-answer">{searchResult.answer}</p>
+        {!!searchResult.results?.length && <details className="answer-evidence-details">
+          <summary>View supporting evidence</summary>
+          <div className="answer-evidence-sources">{searchResult.results.map((result, index) => <article className="knowledge-result-card" key={`${result.id}-${index}`}>
+            {result.entity_name && <h4>{result.entity_name}</h4>}
+            <div className="knowledge-source"><FileCode2 size={13} /><code>{result.file_path || 'Functional analysis evidence'}{result.start_line ? `:${result.start_line}${result.end_line > result.start_line ? `?${result.end_line}` : ''}` : ''}</code>
+              {result.start_line && <button type="button" onClick={() => inspectSource(result)}>Inspect source</button>}</div>
+            <pre>{result.original_content}</pre>
+          </article>)}</div>
+        </details>}
       </section>}
     </>}
     {source && <div className="functional-source-backdrop" role="presentation" onClick={() => setSource(null)}><section className="functional-source-modal" role="dialog" aria-modal="true" aria-label={`Source ${source.path}`} onClick={(event) => event.stopPropagation()}>

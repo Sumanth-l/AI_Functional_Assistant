@@ -42,6 +42,25 @@ def test_processing_status_requires_authentication_and_returns_saved_commit(clie
     assert response.json["processing"]["ready_for_questions"] is False
 
 
+def test_processing_status_reports_local_ollama_models_without_secrets(client, app, monkeypatch):
+    user, headers = make_user(client, "ollama-status@example.com")
+    repository = make_ingested_repository(user)
+    app.config.update(RAG_EMBEDDING_PROVIDER="ollama", RAG_EMBEDDING_MODEL="qwen3-embedding:0.6b",
+        RAG_EMBEDDING_DIMENSIONS=1024, OLLAMA_CHAT_MODEL="qwen3:4b")
+    monkeypatch.setattr("app.routes.processing_routes.ollama_connection_status", lambda: {
+        "connected": True, "model_available": True, "answer_model_available": False,
+        "model": "qwen3-embedding:0.6b", "answer_model": "qwen3:4b",
+        "message": "Ollama is running, but qwen3:4b is not installed."})
+
+    response = client.get(f"/api/repositories/{repository.id}/processing-status", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json["ollama_connection"]["connected"] is True
+    assert response.json["ollama_connection"]["answer_model_available"] is False
+    assert response.json["embedding_dimensions"] == 1024
+    assert "api_key" not in str(response.json).lower()
+
+
 def test_processing_start_creates_one_run_for_repository_commit(client, monkeypatch):
     user, headers = make_user(client, "processing-start@example.com")
     repository = make_ingested_repository(user)

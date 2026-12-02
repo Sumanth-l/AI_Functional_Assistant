@@ -229,22 +229,53 @@ The UI shows each entity's path and line span and each module's supporting file 
 
 The Knowledge Base panel appears below functional analysis for each technically analyzed repository. Select **Build knowledge base** to create path- and line-preserving chunks from parser entities, safe file context, and source-evidenced functional records. Large blocks get parent/child records and overlapping line-based pieces; unchanged hashes retain their existing vectors on a rebuild. Obvious secret files and source files containing recognized hard-coded credentials are skipped.
 
-The PostgreSQL migration enables `vector` and creates `repository_knowledge_chunks` with a 2,560-dimensional vector and an HNSW half-vector expression index, plus a GIN full-text index. The Qwen3-Embedding-4B model card lists a 2,560 output dimension; the code rejects dimension mismatches. The backend does not download or run 4B weights locally. [Qwen3-Embedding-4B model card](https://huggingface.co/Qwen/Qwen3-Embedding-4B)
+The default local model setup uses Ollama for both embeddings and grounded answer generation. The embedding model is `qwen3-embedding:0.6b` at 1,024 dimensions; the answer model is `qwen3:4b`. The backend sends batches to Ollama's `/api/embed` endpoint and chats to `/api/chat`. Both model names and the Ollama base URL are configurable in `backend/.env`. Ollama must be reachable from the Flask host.
 
-Set the hosted endpoints in `backend/.env` (do not add credentials to the frontend):
+Set the local models in `backend/.env` (no model credentials are sent to the frontend):
 
 ```dotenv
-RAG_EMBEDDING_MODEL=Qwen3-Embedding-4B
-RAG_EMBEDDING_DIMENSIONS=2560
-RAG_EMBEDDING_BASE_URL=http://127.0.0.1:8001/v1
-RAG_EMBEDDING_API_KEY=
+OLLAMA_BASE_URL=http://localhost:11434
+RAG_EMBEDDING_PROVIDER=ollama
+RAG_EMBEDDING_MODEL=qwen3-embedding:0.6b
+RAG_EMBEDDING_DIMENSIONS=1024
+RAG_VECTOR_DIMENSIONS=1024
+OLLAMA_CHAT_MODEL=qwen3:4b
+OLLAMA_NUM_CTX=8192
+OLLAMA_TEMPERATURE=0.1
+OLLAMA_NUM_PREDICT=900
+RAG_GENERATION_PROVIDER=ollama
 RAG_RERANKER_MODEL=Qwen3-Reranker-4B
 RAG_RERANK_BASE_URL=http://127.0.0.1:8002
 RAG_RERANK_API_KEY=
 RAG_RERANK_API_STYLE=tei
 ```
 
-The embedding service must expose an OpenAI-compatible `/embeddings` route. The reranker adapter supports TEI-style `/rerank` (`query`, `texts`) and Cohere-style (`query`, `documents`) responses. If the embedding endpoint is missing, indexing still saves chunks and pauses in a resumable `waiting_for_provider` status; keyword search remains available. Missing reranking is surfaced and results retain RRF order. Generation settings are separate; Step 6 intentionally returns sourced retrieval results and does not add a conversational answer-generation interface.
+Install both models on the Ollama host with `ollama pull qwen3-embedding:0.6b` and `ollama pull qwen3:4b`. The repository status panel reports server reachability and model availability. The answer service only receives retrieved source and functional evidence, keeps source citations, and limits context to the configured Ollama context window. Missing Ollama or models are reported as errors; the processing pipeline and question API remain unavailable until required models and the indexed commit are ready. The optional reranker remains independently configured and can be omitted.
+
+### Changing the vector dimension
+
+The currently deployed database has `vector(3072)` with an HNSW `halfvec(3072)` cosine index. The new migration `d870c4f29a61` changes that column and index to 1,024 dimensions. Back up the database before applying it. The migration preserves repository chunks and metadata but clears old-model vectors and marks them pending; rebuild the knowledge index after migration so vectors from different models are never mixed. It is not run automatically by Flask.
+
+From PowerShell in `backend`, make a custom-format backup first (use your configured PostgreSQL connection/authentication):
+
+```powershell
+$env:PGHOST = Read-Host "PostgreSQL host"
+$env:PGUSER = Read-Host "PostgreSQL user"
+$env:PGSSLMODE = "require"
+pg_dump -Fc -h $env:PGHOST -U $env:PGUSER -d neondb -f .\ollama-before-vector-migration.dump
+```
+
+`pg_dump` prompts for the database password when it is not available through your existing PostgreSQL password file/service configuration.
+
+Then, after confirming both Ollama models are installed, apply the migrations and restart Flask:
+
+```powershell
+ollama pull qwen3-embedding:0.6b
+ollama pull qwen3:4b
+.\.venv-py310\Scripts\python.exe -m flask --app run.py db upgrade
+```
+
+The database is currently at Alembic revision `f6b91d03c527`; upgrading applies the pending `b27e6a41c905` processing-state migration followed by `d870c4f29a61`. No migration or data change is performed by the application at startup.
 
 Authenticated API endpoints use the existing repository ownership/project-member checks. Build requires the repository owner or project admin; status/statistics/search require repository access:
 
@@ -275,7 +306,7 @@ cd backend
 .\.venv-py310\Scripts\python.exe scripts\evaluate_repository_rag.py --repository-id 3 --output evaluation\rag_retrieval_report.json
 ```
 
-The committed `backend/evaluation/task_tracker_keyword_baseline.json` records the keyword-only baseline for the stored commit. Qwen embeddings/reranking and the optional `voyage-code-4` comparison were not run because no hosted inference or Voyage credentials are configured. The report therefore measures the available keyword path only; it is not a claim of production semantic retrieval quality.
+The committed `backend/evaluation/task_tracker_keyword_baseline.json` records the keyword-only baseline for the stored commit. Ollama semantic retrieval and the optional `voyage-code-4` comparison were not run as part of that evaluation. The report therefore measures the keyword path only; it is not a claim of production semantic retrieval quality.
 
 ### Analyze application functionality
 

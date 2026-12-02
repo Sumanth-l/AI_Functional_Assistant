@@ -13,7 +13,8 @@ from ..models import (FunctionalAnalysis, KnowledgeBaseBuild, RepositoryAnalysis
                       RepositoryKnowledgeChunk, CodeEntity, ImportedRepositoryFile, RepositoryModule)
 from .chunking_service import build_chunk_candidates
 from .embedding_service import (ModelProviderError, embed_texts, embedding_batch_ranges,
-                                estimate_embedding_tokens, embedding_is_configured)
+                                estimate_embedding_tokens, embedding_is_configured,
+                                embedding_worker_lease_seconds, ollama_connection_status)
 
 
 ACTIVE_BUILD_STATES = {"queued", "processing"}
@@ -77,8 +78,7 @@ def _run_build(app, build_id):
         build_started = time.monotonic()
         worker_token = str(uuid4())
         try:
-            timeout = int(current_app.config["RAG_EMBEDDING_TIMEOUT_SECONDS"])
-            if not _claim_build(build_id, worker_token, lease_seconds=max(120, timeout + 30)):
+            if not _claim_build(build_id, worker_token, lease_seconds=embedding_worker_lease_seconds()):
                 return
             build = db.session.get(KnowledgeBaseBuild, build_id)
             repository = db.session.get(RepositoryImport, build.repository_import_id) if build else None
@@ -180,10 +180,10 @@ def _run_build(app, build_id):
                 for row, state in current_entries if state in {"pending", "failed", "rate_limited", "processing"}]
             if missing_ids and not embedding_is_configured():
                 build.status, build.stage, build.progress = "waiting_for_provider", "waiting_for_embedding_provider", 25
-                if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "gemini":
-                    build.error_message = "Source chunks were saved. Configure GEMINI_API_KEY, then rebuild to resume Gemini embeddings."
+                if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
+                    build.error_message = "Source chunks were saved. Start Ollama and confirm OLLAMA_BASE_URL and the embedding model, then resume indexing."
                 else:
-                    build.error_message = "Source chunks were saved. Configure RAG_EMBEDDING_BASE_URL, then rebuild to resume embeddings."
+                    build.error_message = "Source chunks were saved. Configure the selected embedding endpoint, then resume indexing."
                 build.embeddings_generated = RepositoryKnowledgeChunk.query.filter_by(build_id=build.id, embedding_status="completed").count()
                 build.completed_at = datetime.now(timezone.utc)
                 build.worker_token = build.worker_lease_expires_at = None
@@ -224,18 +224,19 @@ def _run_build(app, build_id):
                     for row in batch:
                         row.embedding_status = "processing"
                     build.status, build.stage, build.error_message = "processing", "generating_embeddings", None
-                    build.worker_lease_expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(120, timeout + 30))
+                    build.worker_lease_expires_at = datetime.now(timezone.utc) + timedelta(
+                        seconds=embedding_worker_lease_seconds())
                     db.session.commit()
 
                     def report_retry(scope, delay, attempt, max_retries):
                         current_build = db.session.get(KnowledgeBaseBuild, build_id)
                         current_build.status, current_build.stage = "processing", "rate_limited"
                         current_build.error_message = (
-                            f"Temporarily rate limited by Gemini ({scope}). Retry {attempt}/{max_retries} "
+                            f"The local embedding provider is busy ({scope}). Retry {attempt}/{max_retries} "
                             f"scheduled in {int(delay)} seconds."
                         )[:500]
                         current_build.worker_lease_expires_at = datetime.now(timezone.utc) + timedelta(
-                            seconds=max(120, delay + timeout + 30))
+                            seconds=max(embedding_worker_lease_seconds(), int(delay + 30)))
                         db.session.commit()
 
                     vectors = embed_texts([row.search_text for row in batch], input_type="document",
@@ -338,11 +339,14 @@ def knowledge_base_statistics(repository, build):
         "pending_chunks": pending_count,
         "processing_chunks": processing_count,
         "skipped_secret_files": build.skipped_chunks if build else 0,
-        "embedding_provider": current_app.config.get("RAG_EMBEDDING_PROVIDER", "openai_compatible"),
+        "embedding_provider": current_app.config.get("RAG_EMBEDDING_PROVIDER", "ollama"),
         "embedding_model": build.embedding_model if build else current_app.config["RAG_EMBEDDING_MODEL"],
         "embedding_dimensions": build.embedding_dimensions if build else current_app.config["RAG_EMBEDDING_DIMENSIONS"],
+        "answer_model": current_app.config.get("OLLAMA_CHAT_MODEL", "qwen3:4b"),
         "reranker_model": build.reranker_model if build else current_app.config["RAG_RERANKER_MODEL"],
         "embedding_provider_configured": embedding_is_configured(),
+        "ollama_connection": (ollama_connection_status()
+            if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama" else None),
         "reranker_provider_configured": bool(current_app.config.get("RAG_RERANK_BASE_URL")),
         "last_indexed_at": build.completed_at.isoformat() if build and build.completed_at else None,
         "error_message": build.error_message if build else None,

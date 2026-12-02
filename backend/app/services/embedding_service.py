@@ -1,4 +1,4 @@
-"""Provider adapters for Gemini and OpenAI-compatible embedding endpoints."""
+"""Provider adapters for local Ollama and OpenAI-compatible embeddings."""
 from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 import math
@@ -31,7 +31,8 @@ _REQUEST_SEMAPHORES = {}
 _SEMAPHORE_LOCK = threading.Lock()
 _LOCAL_REQUEST_LOCK = threading.Lock()
 _ADVISORY_LOCK_KEY = 174263851
-GEMINI_MAX_INPUT_TOKENS_WITH_MARGIN = 2040
+_OLLAMA_STATUS_CACHE = {}
+_OLLAMA_STATUS_CACHE_LOCK = threading.Lock()
 
 
 def estimate_embedding_tokens(text):
@@ -43,13 +44,16 @@ def estimate_embedding_tokens(text):
 
 
 def embedding_input_limit():
-    return min(GEMINI_MAX_INPUT_TOKENS_WITH_MARGIN,
-        max(1, int(current_app.config.get("RAG_EMBEDDING_MAX_INPUT_TOKENS", 1800))))
+    return max(1, int(current_app.config.get("RAG_EMBEDDING_MAX_INPUT_TOKENS", 1800)))
 
 
 def embedding_batch_ranges(texts, *, max_items=None, max_tokens=None, max_input_tokens=None):
     """Return stable slices bounded by per-input, item-count, and batch-token limits."""
-    max_items = max_items or int(current_app.config.get("RAG_EMBEDDING_BATCH_SIZE", 16))
+    if max_items is None:
+        if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
+            max_items = int(current_app.config.get("OLLAMA_EMBEDDING_BATCH_SIZE", 4))
+        else:
+            max_items = int(current_app.config.get("RAG_EMBEDDING_BATCH_SIZE", 16))
     max_tokens = max_tokens or int(current_app.config.get("RAG_EMBEDDING_MAX_BATCH_TOKENS", 12000))
     max_input_tokens = min(max_input_tokens or embedding_input_limit(), embedding_input_limit())
     inputs_per_minute = max(0, int(current_app.config.get("RAG_EMBEDDING_INPUTS_PER_MINUTE", 0)))
@@ -80,24 +84,62 @@ def embedding_batch_ranges(texts, *, max_items=None, max_tokens=None, max_input_
     return ranges
 
 
+def embedding_request_timeout_seconds():
+    if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
+        return max(1, int(current_app.config.get("OLLAMA_EMBEDDING_TIMEOUT_SECONDS", 60)))
+    return max(1, int(current_app.config.get("RAG_EMBEDDING_TIMEOUT_SECONDS", 90)))
+
+
+def embedding_request_max_retries():
+    if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
+        return max(0, int(current_app.config.get("OLLAMA_EMBEDDING_MAX_RETRIES", 1)))
+    return max(0, int(current_app.config.get("RAG_EMBEDDING_MAX_RETRIES", 3)))
+
+
+def embedding_worker_lease_seconds():
+    """Cover the full provider timeout and retry/backoff window before lease reclaim."""
+    retries = embedding_request_max_retries()
+    timeout = embedding_request_timeout_seconds()
+    base = max(0.1, float(current_app.config.get("RAG_EMBEDDING_RETRY_BASE_SECONDS", 2)))
+    cap = max(base, float(current_app.config.get("RAG_EMBEDDING_RETRY_MAX_SECONDS", 60)))
+    retry_wait = sum(min(cap, base * (2 ** attempt)) for attempt in range(retries))
+    return max(120, int(timeout * (retries + 1) + retry_wait + 30))
+
+
 @contextmanager
 def _request_slot(item_count, token_count):
     """Serialize provider calls across PostgreSQL-backed workers and apply optional local quotas."""
     concurrency = max(1, min(8, int(current_app.config.get("RAG_EMBEDDING_MAX_CONCURRENT_REQUESTS", 1))))
     with _SEMAPHORE_LOCK:
         semaphore = _REQUEST_SEMAPHORES.setdefault(concurrency, threading.BoundedSemaphore(concurrency))
-    semaphore.acquire()
+    lock_wait = max(1, int(current_app.config.get("RAG_EMBEDDING_LOCK_WAIT_SECONDS", 30)))
+    if not semaphore.acquire(timeout=lock_wait):
+        raise ModelProviderError("Another local embedding request is still running. The build can be resumed after it finishes.",
+            rate_limited=True, quota_scope="local_worker_busy", retry_after=lock_wait)
     connection = None
     locked = False
     local_locked = False
     try:
         connection = db.engine.connect()
         if db.engine.dialect.name == "postgresql":
-            connection.exec_driver_sql("SELECT pg_advisory_lock(%s)", (_ADVISORY_LOCK_KEY,))
-            connection.commit()
-            locked = True
+            deadline = time.monotonic() + lock_wait
+            while True:
+                acquired = connection.exec_driver_sql(
+                    "SELECT pg_try_advisory_xact_lock(%s)", (_ADVISORY_LOCK_KEY,)
+                ).scalar()
+                if acquired:
+                    locked = True
+                    break
+                if time.monotonic() >= deadline:
+                    raise ModelProviderError(
+                        "Another embedding worker still holds the database request lock. The index was paused safely; retry after that request releases it.",
+                        rate_limited=True, quota_scope="database_worker_busy", retry_after=lock_wait,
+                    )
+                time.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
         else:
-            _LOCAL_REQUEST_LOCK.acquire()
+            if not _LOCAL_REQUEST_LOCK.acquire(timeout=lock_wait):
+                raise ModelProviderError("Another local embedding request is still running. The build can be resumed after it finishes.",
+                    rate_limited=True, quota_scope="local_worker_busy", retry_after=lock_wait)
             local_locked = True
 
         min_interval = max(0.0, float(current_app.config.get("RAG_EMBEDDING_MIN_REQUEST_INTERVAL_SECONDS", 0.25)))
@@ -146,7 +188,6 @@ def _request_slot(item_count, token_count):
                 oldest = events[0].created_at
                 if oldest.tzinfo is None:
                     oldest = oldest.replace(tzinfo=timezone.utc)
-                connection.rollback()
                 time.sleep(max(0.1, min(60.0, (oldest + timedelta(seconds=60) - now).total_seconds())))
                 now = datetime.now(timezone.utc)
                 window_start = now - timedelta(seconds=60)
@@ -159,13 +200,11 @@ def _request_slot(item_count, token_count):
         yield
     finally:
         try:
-            if locked and connection is not None:
-                try:
-                    connection.exec_driver_sql("SELECT pg_advisory_unlock(%s)", (_ADVISORY_LOCK_KEY,))
+            if connection is not None:
+                # The transaction-scoped advisory lock is released by commit/rollback
+                # before the connection returns to a transaction-pooled Neon backend.
+                if locked:
                     connection.commit()
-                finally:
-                    connection.close()
-            elif connection is not None:
                 connection.close()
         finally:
             if local_locked:
@@ -175,14 +214,58 @@ def _request_slot(item_count, token_count):
 
 def embedding_is_configured():
     provider = current_app.config.get("RAG_EMBEDDING_PROVIDER", "openai_compatible")
-    if provider == "gemini":
-        return bool(current_app.config.get("GEMINI_API_KEY"))
-    if provider in {"openai_compatible", "qwen"}:
+    if provider == "ollama":
+        return bool(current_app.config.get("OLLAMA_BASE_URL") and current_app.config.get("RAG_EMBEDDING_MODEL"))
+    if provider == "openai_compatible":
         return bool(current_app.config.get("RAG_EMBEDDING_BASE_URL"))
     return False
 
 
-def _qwen_headers():
+def ollama_connection_status(force_refresh=False):
+    """Check Ollama and the configured embedding model without returning credentials."""
+    base_url = current_app.config.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+    model = current_app.config.get("RAG_EMBEDDING_MODEL", "")
+    answer_model = current_app.config.get("OLLAMA_CHAT_MODEL", "qwen3:4b")
+    cache_key = (base_url, model, answer_model)
+    now = time.monotonic()
+    with _OLLAMA_STATUS_CACHE_LOCK:
+        cached = _OLLAMA_STATUS_CACHE.get(cache_key)
+        if not force_refresh and cached and now - cached[0] < 5:
+            return dict(cached[1])
+    result = {"connected": False, "model_available": False, "answer_model_available": False,
+              "model": model, "answer_model": answer_model,
+              "message": "Ollama is unavailable at the configured local endpoint."}
+    timeout = min(5, max(1, int(current_app.config.get("RAG_EMBEDDING_TIMEOUT_SECONDS", 5))))
+    try:
+        response = requests.get(f"{base_url}/api/tags", timeout=timeout)
+        if response.status_code >= 500:
+            result["message"] = "Ollama returned a server error while checking local models."
+        elif not response.ok:
+            result["message"] = f"Ollama model status check failed (HTTP {response.status_code})."
+        else:
+            data = response.json()
+            names = {item.get("name") or item.get("model") for item in data.get("models", [])
+                     if isinstance(item, dict)}
+            result["connected"] = True
+            result["model_available"] = model in names
+            result["answer_model_available"] = answer_model in names
+            missing = [name for name, available in ((model, result["model_available"]),
+                (answer_model, result["answer_model_available"])) if not available]
+            result["message"] = (None if not missing else
+                "Ollama is running, but required model(s) are not installed: " + ", ".join(missing) +
+                ". Run " + "; ".join(f"`ollama pull {name}`" for name in missing) + " on the Ollama host.")
+    except requests.Timeout:
+        result["message"] = "Ollama did not respond before the connection check timed out."
+    except requests.RequestException:
+        result["message"] = "Ollama could not be reached. Start Ollama and confirm OLLAMA_BASE_URL."
+    except (ValueError, TypeError, AttributeError):
+        result["message"] = "Ollama returned an invalid model list."
+    with _OLLAMA_STATUS_CACHE_LOCK:
+        _OLLAMA_STATUS_CACHE[cache_key] = (time.monotonic(), dict(result))
+    return result
+
+
+def _compatible_headers():
     headers = {"Content-Type": "application/json"}
     api_key = current_app.config.get("RAG_EMBEDDING_API_KEY")
     if api_key:
@@ -190,10 +273,8 @@ def _qwen_headers():
     return headers
 
 
-def _qwen_input(text, input_type):
-    instruction = "Retrieve relevant evidence that answers questions about a software repository."
-    label = "Query" if input_type == "query" else "Passage"
-    return f"Instruct: {instruction}\n{label}: {text}"
+def _compatible_input(text, input_type):
+    return text
 
 
 def _retry_delay(response, attempt):
@@ -233,31 +314,6 @@ def _retry_delay(response, attempt):
     return random.uniform(upper * 0.5, upper)
 
 
-def _rate_limit_scope(response):
-    """Return a safe quota category without echoing provider payload details."""
-    try:
-        error = response.json().get("error", {})
-        details = error.get("details", [])
-        labels = []
-        for detail in details:
-            if not isinstance(detail, dict):
-                continue
-            labels.extend(str(detail.get(key, "")) for key in ("quotaId", "quotaMetric"))
-            for violation in detail.get("violations", []):
-                if isinstance(violation, dict):
-                    labels.extend(str(violation.get(key, "")) for key in ("quotaId", "quotaMetric"))
-        combined = " ".join(labels).lower()
-        if any(marker in combined for marker in ("perday", "per_day", "requestsperday", "rpd")):
-            return "daily"
-        if any(marker in combined for marker in ("tokensperminute", "token_per_minute", "tpm")):
-            return "tokens_per_minute"
-        if any(marker in combined for marker in ("perminute", "per_minute", "rpm")):
-            return "minute"
-    except (ValueError, TypeError, AttributeError):
-        pass
-    return "unknown"
-
-
 def _http_error_message(status, provider):
     if status == 400:
         return f"{provider} rejected the embedding request (HTTP 400). Check the model, task type, dimensions, and input size."
@@ -266,42 +322,41 @@ def _http_error_message(status, provider):
     if status == 403:
         return f"{provider} denied the embedding request (HTTP 403). Check project access and model availability."
     if status == 404:
-        return f"{provider} could not find the configured embedding model (HTTP 404)."
+        return f"{provider} could not find the requested endpoint or model (HTTP 404)."
     return f"{provider} embedding request failed (HTTP {status})."
 
 
 def _post_json(url, headers, body, *, item_count=1, token_count=1, on_retry=None):
-    retries = max(0, int(current_app.config.get("RAG_EMBEDDING_MAX_RETRIES", 3)))
-    timeout = int(current_app.config["RAG_EMBEDDING_TIMEOUT_SECONDS"])
-    provider_name = "Gemini" if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "gemini" else "Embedding provider"
+    retries = embedding_request_max_retries()
+    timeout = embedding_request_timeout_seconds()
+    provider_name = "Ollama" if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama" else "Embedding provider"
     for attempt in range(retries + 1):
         response = None
+        request_started = time.monotonic()
         try:
             with _request_slot(item_count, token_count):
                 response = requests.post(url, headers=headers, json=body, timeout=timeout)
-                # Keep the shared PostgreSQL advisory lock during a 429 cooldown.
-                # Otherwise another worker can immediately send the next batch
-                # while this worker is sleeping, creating a retry storm.
+                current_app.logger.info(
+                    "Embedding request completed provider=%s model=%s items=%s attempt=%s status=%s elapsed_seconds=%.2f",
+                    provider_name, current_app.config.get("RAG_EMBEDDING_MODEL", "configured"),
+                    item_count, attempt + 1, response.status_code, time.monotonic() - request_started,
+                )
+                # Keep the shared PostgreSQL advisory lock during a 429 cooldown
+                # so another worker cannot immediately send another request.
                 if response.status_code == 429:
                     delay = _retry_delay(response, attempt)
-                    scope = _rate_limit_scope(response)
                     current_app.logger.warning(
-                        "Embedding provider rate limit scope=%s attempt=%s/%s wait_seconds=%.1f",
-                        scope, attempt + 1, retries + 1, delay,
+                        "Embedding provider rate limit provider=%s attempt=%s/%s wait_seconds=%.1f",
+                        provider_name, attempt + 1, retries + 1, delay,
                     )
-                    if scope == "daily":
-                        raise ModelProviderError(
-                            "Gemini's daily embedding quota is exhausted. Indexing is paused; resume after the quota reset or update the project's active quota.",
-                            rate_limited=True, quota_scope=scope, retry_after=delay,
-                        )
                     if attempt < retries:
                         if on_retry:
-                            on_retry(scope, delay, attempt + 1, retries)
+                            on_retry("provider_busy", delay, attempt + 1, retries)
                         time.sleep(delay)
                         continue
                     raise ModelProviderError(
-                        f"Gemini rate limit persisted after {retries} retries. Indexing is paused; check the active model quota and resume later.",
-                        rate_limited=True, quota_scope=scope, retry_after=delay,
+                        f"{provider_name} is still rate-limiting embedding requests after {retries} retries. Indexing is paused; check the local provider load and resume later.",
+                        rate_limited=True, quota_scope="provider_busy", retry_after=delay,
                     )
             if response.status_code in TRANSIENT_HTTP_STATUSES:
                 delay = _retry_delay(response, attempt)
@@ -309,6 +364,17 @@ def _post_json(url, headers, body, *, item_count=1, token_count=1, on_retry=None
                     time.sleep(delay)
                     continue
                 raise ModelProviderError(_http_error_message(response.status_code, provider_name), permanent=True)
+            if response.status_code == 404 and current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
+                try:
+                    error_text = str(response.json().get("error", "")).lower()
+                except (ValueError, AttributeError):
+                    error_text = ""
+                if "model" in error_text and ("not found" in error_text or "pull" in error_text):
+                    model = current_app.config.get("RAG_EMBEDDING_MODEL", "configured embedding model")
+                    raise ModelProviderError(
+                        f"Ollama embedding model {model} is not installed. Run `ollama pull {model}` on the Ollama host.",
+                        permanent=True,
+                    )
             response.raise_for_status()
             try:
                 return response.json()
@@ -317,50 +383,36 @@ def _post_json(url, headers, body, *, item_count=1, token_count=1, on_retry=None
         except ModelProviderError:
             raise
         except requests.Timeout as exc:
+            current_app.logger.warning(
+                "Embedding request timed out provider=%s model=%s items=%s attempt=%s/%s timeout_seconds=%s",
+                provider_name, current_app.config.get("RAG_EMBEDDING_MODEL", "configured"),
+                item_count, attempt + 1, retries + 1, timeout,
+            )
             if attempt < retries:
                 time.sleep(_retry_delay(None, attempt))
                 continue
-            raise ModelProviderError("The embedding provider timed out after configured retries.") from exc
+            raise ModelProviderError(f"{provider_name} timed out after configured retries.") from exc
         except requests.RequestException as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)
             if (status in TRANSIENT_HTTP_STATUSES or status is None) and attempt < retries:
                 time.sleep(_retry_delay(response, attempt))
                 continue
-            message = _http_error_message(status, provider_name) if status else "The embedding provider could not be reached after configured retries."
+            message = _http_error_message(status, provider_name) if status else f"{provider_name} could not be reached after configured retries. Start Ollama and check OLLAMA_BASE_URL."
             raise ModelProviderError(message, permanent=bool(status and status not in TRANSIENT_HTTP_STATUSES)) from exc
     raise ModelProviderError("The embedding provider request failed after configured retries.")
 
 
-def _gemini_content(text):
-    return {"parts": [{"text": text}]}
-
-
-def _gemini_embed(texts, input_type, on_retry=None):
-    model = current_app.config["RAG_EMBEDDING_MODEL"]
+def _ollama_embed(texts, on_retry=None):
+    base_url = current_app.config.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
     dimensions = int(current_app.config["RAG_EMBEDDING_DIMENSIONS"])
-    model_resource = model if model.startswith("models/") else f"models/{model}"
-    task_type = "RETRIEVAL_QUERY" if input_type == "query" else "RETRIEVAL_DOCUMENT"
-    headers = {"Content-Type": "application/json", "x-goog-api-key": current_app.config["GEMINI_API_KEY"]}
-    root = "https://generativelanguage.googleapis.com/v1beta/models/"
-    token_count = sum(estimate_embedding_tokens(text) for text in texts)
-
-    if len(texts) == 1:
-        payload = _post_json(f"{root}{model_resource.removeprefix('models/')}:embedContent", headers, {
-            "content": _gemini_content(texts[0]), "taskType": task_type,
-            "outputDimensionality": dimensions,
-        }, item_count=1, token_count=token_count, on_retry=on_retry)
-        embedding = payload.get("embedding") if isinstance(payload, dict) else None
-        raw_vectors = [embedding.get("values") if isinstance(embedding, dict) else None]
-    else:
-        payload = _post_json(f"{root}{model_resource.removeprefix('models/')}:batchEmbedContents", headers, {
-            "requests": [{"model": model_resource, "content": _gemini_content(text),
-                "taskType": task_type, "outputDimensionality": dimensions} for text in texts],
-        }, item_count=len(texts), token_count=token_count, on_retry=on_retry)
-        embeddings = payload.get("embeddings") if isinstance(payload, dict) else None
-        if not isinstance(embeddings, list):
-            raise ModelProviderError("The Gemini provider response did not contain an embeddings list.")
-        raw_vectors = [item.get("values") if isinstance(item, dict) else None for item in embeddings]
-    return _validate_vectors(raw_vectors, len(texts), dimensions)
+    model = current_app.config["RAG_EMBEDDING_MODEL"]
+    payload = _post_json(f"{base_url}/api/embed", {"Content-Type": "application/json"}, {
+        "model": model, "input": texts, "dimensions": dimensions, "truncate": False,
+    }, item_count=len(texts), token_count=sum(estimate_embedding_tokens(text) for text in texts), on_retry=on_retry)
+    vectors = payload.get("embeddings") if isinstance(payload, dict) else None
+    if not isinstance(vectors, list):
+        raise ModelProviderError("Ollama's embedding response did not contain an embeddings array.")
+    return _validate_vectors(vectors, len(texts), dimensions)
 
 
 def _openai_compatible_embed(texts, input_type):
@@ -368,9 +420,9 @@ def _openai_compatible_embed(texts, input_type):
         raise ModelProviderError("Configure RAG_EMBEDDING_BASE_URL for the OpenAI-compatible embedding provider.")
     url = current_app.config["RAG_EMBEDDING_BASE_URL"].rstrip("/")
     url = url if url.endswith("/embeddings") else f"{url}/embeddings"
-    payload = _post_json(url, _qwen_headers(), {
+    payload = _post_json(url, _compatible_headers(), {
         "model": current_app.config["RAG_EMBEDDING_MODEL"],
-        "input": [_qwen_input(text, input_type) for text in texts], "encoding_format": "float",
+        "input": [_compatible_input(text, input_type) for text in texts], "encoding_format": "float",
     })
     try:
         vectors = [item["embedding"] for item in sorted(payload["data"], key=lambda item: item["index"])]
@@ -400,25 +452,25 @@ def embed_texts(texts, *, input_type="document", on_retry=None):
     if not texts:
         return []
     dimensions = int(current_app.config["RAG_EMBEDDING_DIMENSIONS"])
-    vector_dimensions = int(current_app.config.get("RAG_VECTOR_DIMENSIONS", 3072))
+    vector_dimensions = int(current_app.config.get("RAG_VECTOR_DIMENSIONS", 1024))
     if dimensions != vector_dimensions:
         raise ModelProviderError(f"Configured embedding dimensions ({dimensions}) do not match the database vector column ({vector_dimensions}). Run the dimension migration before indexing.")
 
-    provider = current_app.config.get("RAG_EMBEDDING_PROVIDER", "openai_compatible")
-    if provider == "gemini":
+    provider = current_app.config.get("RAG_EMBEDDING_PROVIDER", "ollama")
+    if provider == "ollama":
         ranges = embedding_batch_ranges(texts)
-    elif provider in {"openai_compatible", "qwen"}:
-        ranges = [(0, len(texts))]
+    elif provider == "openai_compatible":
+        ranges = embedding_batch_ranges(texts)
     else:
-        raise ModelProviderError("RAG_EMBEDDING_PROVIDER must be 'gemini' or 'openai_compatible'.", permanent=True)
+        raise ModelProviderError("RAG_EMBEDDING_PROVIDER must be 'ollama' or 'openai_compatible'.", permanent=True)
     vectors = []
-    if provider == "gemini":
-        if not current_app.config.get("GEMINI_API_KEY"):
-            raise ModelProviderError("Configure GEMINI_API_KEY for the Gemini embedding provider.")
+    if provider == "ollama":
+        if not embedding_is_configured():
+            raise ModelProviderError("Set OLLAMA_BASE_URL and RAG_EMBEDDING_MODEL in the backend environment.")
         for start, end in ranges:
-            vectors.extend(_gemini_embed(texts[start:end], input_type, on_retry=on_retry))
+            vectors.extend(_ollama_embed(texts[start:end], on_retry=on_retry))
         return vectors
-    if provider in {"openai_compatible", "qwen"}:
+    if provider == "openai_compatible":
         for start, end in ranges:
             vectors.extend(_openai_compatible_embed(texts[start:end], input_type))
         return vectors

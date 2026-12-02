@@ -173,6 +173,10 @@
 .processing-dashboard-header h3 { margin: 4px 0; color: #303b4b; font-size: 17px; }
 .processing-dashboard-header p, .repository-ask-panel > div span { margin: 0; color: #78818e; font-size: 12px; }
 .processing-dashboard-header > code { color: #78818e; font-size: 10px; }
+.ollama-connection { display: grid; gap: 3px; margin: 12px 0; padding: 9px 12px; border-radius: 8px; font-size: 11px; }
+.ollama-connection.is-ready { border: 1px solid #b7dfc5; background: #f1faf4; color: #28623c; }
+.ollama-connection.is-unavailable { border: 1px solid #e6d29b; background: #fffaf0; color: #75643a; }
+.ollama-connection small { line-height: 1.45; overflow-wrap: anywhere; }
 .processing-current-stage { margin: 0; color: #5651b5; font-size: 12px; font-weight: 600; }
 .repository-processing-stepper { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
 .repository-processing-step { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 10px; position: relative; padding: 10px 0; }
@@ -198,6 +202,9 @@
 .repository-ask-panel form > div { display: flex; gap: 8px; }
 .repository-ask-panel input { flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid #dfe3e9; border-radius: 8px; font: inherit; font-size: 12px; }
 .processing-evidence-results { display: grid; gap: 8px; }
+.answer-evidence-details { border-top: 1px solid #eceef3; padding-top: 8px; }
+.answer-evidence-details > summary { color: #6b7280; cursor: pointer; font-size: 11px; }
+.answer-evidence-sources { display: grid; gap: 8px; margin-top: 8px; }
 .processing-evidence-results > strong { color: #3d4755; font-size: 12px; }
 .processing-evidence-results > .repository-generated-answer { margin: 2px 0 8px; padding: 12px 14px; border: 1px solid #e6e8f2; border-radius: 9px; background: #f8f8ff; color: #303b4b; font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
 .processing-evidence-heading { margin-top: 6px; }
@@ -269,6 +276,7 @@
 .knowledge-stats code { color: #515b69; }
 .knowledge-provider-note { margin: 0; padding: 8px; border-left: 3px solid #d7bd69; border-radius: 4px; background: #fffaf0; color: #75643a; font-size: 10px; line-height: 1.5; }
 .knowledge-provider-note code { overflow-wrap: anywhere; }
+.knowledge-ollama-ready { margin: 0; padding: 8px; border-left: 3px solid #55a878; border-radius: 4px; background: #f1faf4; color: #28623c; font-size: 10px; line-height: 1.5; }
 .knowledge-search-form { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid #eceef3; }
 .knowledge-search-form > label { color: #4d5866; font-size: 10px; font-weight: 600; }
 .knowledge-search-form > div { display: flex; gap: 7px; }

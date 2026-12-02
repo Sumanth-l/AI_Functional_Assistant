@@ -1,5 +1,6 @@
 """Repository-aware, source-line-preserving hierarchical chunk construction."""
 import hashlib
+import math
 import re
 
 from .functional_analysis_utils import module_for_path
@@ -25,8 +26,32 @@ ENTITY_BATCH_SIZE = 12
 
 
 def estimate_tokens(text):
-    """Conservative code-token estimate; used to bound chunks without downloading model weights."""
-    return max(1, len(TOKEN_PATTERN.findall(text)))
+    """Bound chunks with the same lexical and UTF-8 byte guard as embedding requests."""
+    value = str(text or "")
+    lexical = len(TOKEN_PATTERN.findall(value))
+    byte_bound = math.ceil(len(value.encode("utf-8", errors="replace")) / 3)
+    return max(1, lexical, byte_bound)
+
+
+def _split_long_line(line, start_line, max_tokens):
+    """Split a single minified/very long source line to the token budget."""
+    parts, offset = [], 0
+    while offset < len(line):
+        low, high, best = offset + 1, min(len(line), offset + max_tokens * 3), offset
+        while low <= high:
+            middle = (low + high) // 2
+            if estimate_tokens(line[offset:middle]) <= max_tokens:
+                best = middle
+                low = middle + 1
+            else:
+                high = middle - 1
+        if best == offset:
+            # A single Unicode codepoint can exceed a one-token byte budget;
+            # real embedding budgets are much larger, but always make progress.
+            best = offset + 1
+        parts.append((line[offset:best], start_line, start_line))
+        offset = best
+    return parts
 
 
 def is_secret_file(path, content):
@@ -56,9 +81,7 @@ def _split_lines(content, start_line, max_tokens, overlap_tokens):
                 break
             if end == cursor and amount > max_tokens:
                 # Bound generated/minified lines while keeping the original source line reference.
-                width = max(256, max_tokens * 5)
-                for offset in range(0, len(lines[end]), width):
-                    output.append((lines[end][offset:offset + width], start_line + end, start_line + end))
+                output.extend(_split_long_line(lines[end], start_line + end, max_tokens))
                 end += 1
                 break
             token_total += amount
@@ -79,12 +102,16 @@ def _split_lines(content, start_line, max_tokens, overlap_tokens):
 def _candidate(content, *, path=None, chunk_type, entity=None, module_id=None, start=None, end=None,
                parent_ref=None, metadata=None, max_tokens=1200, overlap_tokens=100):
     parent_key = parent_ref
-    if estimate_tokens(content) <= max_tokens:
+    prefix = "\n".join(filter(None, [path, entity, chunk_type]))
+    prefix_tokens = estimate_tokens(prefix) if prefix else 0
+    # search_text includes path/entity/type in addition to source content.
+    content_budget = max(1, max_tokens - prefix_tokens - 3)
+    if estimate_tokens(content) <= content_budget:
         fragments = [(content, start, end, False)]
     else:
         # Oversized complete entities remain as unembedded parent records; children are indexed.
         fragments = [(content, start, end, True)]
-        for index, (part, first_line, last_line) in enumerate(_split_lines(content, start or 1, max_tokens, overlap_tokens)):
+        for index, (part, first_line, last_line) in enumerate(_split_lines(content, start or 1, content_budget, overlap_tokens)):
             fragments.append((part, first_line, last_line, False))
     result, anchor_key = [], None
     for index, (part, first, last, parent_only) in enumerate(fragments):

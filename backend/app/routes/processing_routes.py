@@ -5,6 +5,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from ..extensions import db
 from ..models import RepositoryProcessingRun
 from ..services.repository_processing_service import create_or_resume_processing, processing_run_for_repository
+from ..services.embedding_service import ollama_connection_status
 from .github_routes import _actor, _repository_for_actor
 
 
@@ -65,6 +66,10 @@ def get_processing_status(repository_id):
     try:
         run = processing_run_for_repository(repository)
         return jsonify(status="success", processing=run.to_dict() if run else None,
+            ollama_connection=(ollama_connection_status() if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama" else None),
+            embedding_model=current_app.config.get("RAG_EMBEDDING_MODEL"),
+            embedding_dimensions=current_app.config.get("RAG_EMBEDDING_DIMENSIONS"),
+            answer_model=current_app.config.get("OLLAMA_CHAT_MODEL"),
             repository={"id": repository.id, "full_name": f"{repository.github_owner}/{repository.repository_name}",
                 "commit_sha": repository.last_imported_commit_sha or repository.latest_commit_sha,
                 "branch_name": repository.selected_branch}), 200
