@@ -224,7 +224,8 @@ def test_partial_rate_limit_resumes_after_restart_without_regenerating_saved_vec
         db.session.commit()
         app.config.update(RAG_EMBEDDING_PROVIDER="ollama", RAG_EMBEDDING_MODEL="qwen3-embedding:0.6b",
             RAG_EMBEDDING_DIMENSIONS=1024, RAG_VECTOR_DIMENSIONS=1024,
-            RAG_EMBEDDING_BATCH_SIZE=1, RAG_EMBEDDING_MIN_REQUEST_INTERVAL_SECONDS=0)
+            OLLAMA_EMBEDDING_BATCH_SIZE=1, RAG_EMBEDDING_BATCH_SIZE=1,
+            RAG_EMBEDDING_MIN_REQUEST_INTERVAL_SECONDS=0)
         candidates = []
         for index in range(2):
             content = f"source chunk {index}"

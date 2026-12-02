@@ -32,11 +32,16 @@ class Config:
     GITHUB_MAX_SOURCE_FILE_BYTES = int(os.getenv("GITHUB_MAX_SOURCE_FILE_BYTES", str(1024 * 1024)))
     GITHUB_MAX_TREE_ENTRIES = int(os.getenv("GITHUB_MAX_TREE_ENTRIES", "100000"))
     RAG_EMBEDDING_PROVIDER = os.getenv("RAG_EMBEDDING_PROVIDER", "ollama").strip().lower()
-    _embedding_default_model = "qwen3-embedding:0.6b" if RAG_EMBEDDING_PROVIDER == "ollama" else "embedding-model"
+    _embedding_default_model = {
+        "ollama": "qwen3-embedding:0.6b",
+        "cloudflare": "@cf/qwen/qwen3-embedding-0.6b",
+    }.get(RAG_EMBEDDING_PROVIDER, "embedding-model")
     _embedding_default_dimensions = "1024"
     RAG_EMBEDDING_MODEL = os.getenv("RAG_EMBEDDING_MODEL", _embedding_default_model)
     RAG_EMBEDDING_DIMENSIONS = int(os.getenv("RAG_EMBEDDING_DIMENSIONS", _embedding_default_dimensions))
     RAG_VECTOR_DIMENSIONS = int(os.getenv("RAG_VECTOR_DIMENSIONS", str(RAG_EMBEDDING_DIMENSIONS)))
+    CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "")
     OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
     OLLAMA_CHAT_MODEL = os.getenv("OLLAMA_CHAT_MODEL", "qwen3:4b")
     OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
@@ -49,7 +54,7 @@ class Config:
     RAG_EMBEDDING_MAX_RETRIES = int(os.getenv("RAG_EMBEDDING_MAX_RETRIES", "5"))
     OLLAMA_EMBEDDING_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_EMBEDDING_TIMEOUT_SECONDS", "60"))
     OLLAMA_EMBEDDING_MAX_RETRIES = int(os.getenv("OLLAMA_EMBEDDING_MAX_RETRIES", "1"))
-    OLLAMA_EMBEDDING_BATCH_SIZE = int(os.getenv("OLLAMA_EMBEDDING_BATCH_SIZE", "1"))
+    OLLAMA_EMBEDDING_BATCH_SIZE = int(os.getenv("OLLAMA_EMBEDDING_BATCH_SIZE", "4"))
     RAG_EMBEDDING_RETRY_BASE_SECONDS = float(os.getenv("RAG_EMBEDDING_RETRY_BASE_SECONDS", "2"))
     RAG_EMBEDDING_RETRY_MAX_SECONDS = float(os.getenv("RAG_EMBEDDING_RETRY_MAX_SECONDS", "60"))
     RAG_EMBEDDING_BATCH_SIZE = int(os.getenv("RAG_EMBEDDING_BATCH_SIZE", "16"))

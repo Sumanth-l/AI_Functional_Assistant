@@ -216,6 +216,11 @@ def embedding_is_configured():
     provider = current_app.config.get("RAG_EMBEDDING_PROVIDER", "openai_compatible")
     if provider == "ollama":
         return bool(current_app.config.get("OLLAMA_BASE_URL") and current_app.config.get("RAG_EMBEDDING_MODEL"))
+    if provider == "cloudflare":
+        return bool(current_app.config.get("CLOUDFLARE_ACCOUNT_ID")
+            and current_app.config.get("CLOUDFLARE_API_TOKEN")
+            and current_app.config.get("RAG_EMBEDDING_MODEL") == "@cf/qwen/qwen3-embedding-0.6b"
+            and int(current_app.config.get("RAG_EMBEDDING_DIMENSIONS", 0)) == 1024)
     if provider == "openai_compatible":
         return bool(current_app.config.get("RAG_EMBEDDING_BASE_URL"))
     return False
@@ -329,7 +334,10 @@ def _http_error_message(status, provider):
 def _post_json(url, headers, body, *, item_count=1, token_count=1, on_retry=None):
     retries = embedding_request_max_retries()
     timeout = embedding_request_timeout_seconds()
-    provider_name = "Ollama" if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama" else "Embedding provider"
+    provider_name = {
+        "ollama": "Ollama",
+        "cloudflare": "Cloudflare Workers AI",
+    }.get(current_app.config.get("RAG_EMBEDDING_PROVIDER"), "Embedding provider")
     for attempt in range(retries + 1):
         response = None
         request_started = time.monotonic()
@@ -355,7 +363,7 @@ def _post_json(url, headers, body, *, item_count=1, token_count=1, on_retry=None
                         time.sleep(delay)
                         continue
                     raise ModelProviderError(
-                        f"{provider_name} is still rate-limiting embedding requests after {retries} retries. Indexing is paused; check the local provider load and resume later.",
+                        f"{provider_name} is still rate-limiting embedding requests after {retries} retries. Indexing is paused; check the provider quota and retry after its cooldown.",
                         rate_limited=True, quota_scope="provider_busy", retry_after=delay,
                     )
             if response.status_code in TRANSIENT_HTTP_STATUSES:
@@ -397,7 +405,14 @@ def _post_json(url, headers, body, *, item_count=1, token_count=1, on_retry=None
             if (status in TRANSIENT_HTTP_STATUSES or status is None) and attempt < retries:
                 time.sleep(_retry_delay(response, attempt))
                 continue
-            message = _http_error_message(status, provider_name) if status else f"{provider_name} could not be reached after configured retries. Start Ollama and check OLLAMA_BASE_URL."
+            if status:
+                message = _http_error_message(status, provider_name)
+            elif current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
+                message = "Ollama could not be reached after configured retries. Start Ollama and check OLLAMA_BASE_URL."
+            elif current_app.config.get("RAG_EMBEDDING_PROVIDER") == "cloudflare":
+                message = "Cloudflare Workers AI could not be reached after configured retries. Check backend outbound network access and Cloudflare configuration."
+            else:
+                message = f"{provider_name} could not be reached after configured retries. Check the embedding endpoint configuration."
             raise ModelProviderError(message, permanent=bool(status and status not in TRANSIENT_HTTP_STATUSES)) from exc
     raise ModelProviderError("The embedding provider request failed after configured retries.")
 
@@ -406,13 +421,26 @@ def _ollama_embed(texts, on_retry=None):
     base_url = current_app.config.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
     dimensions = int(current_app.config["RAG_EMBEDDING_DIMENSIONS"])
     model = current_app.config["RAG_EMBEDDING_MODEL"]
-    payload = _post_json(f"{base_url}/api/embed", {"Content-Type": "application/json"}, {
-        "model": model, "input": texts, "dimensions": dimensions, "truncate": False,
-    }, item_count=len(texts), token_count=sum(estimate_embedding_tokens(text) for text in texts), on_retry=on_retry)
-    vectors = payload.get("embeddings") if isinstance(payload, dict) else None
-    if not isinstance(vectors, list):
-        raise ModelProviderError("Ollama's embedding response did not contain an embeddings array.")
-    return _validate_vectors(vectors, len(texts), dimensions)
+    started = time.monotonic()
+    succeeded = False
+    try:
+        payload = _post_json(f"{base_url}/api/embed", {"Content-Type": "application/json"}, {
+            "model": model, "input": texts, "dimensions": dimensions, "truncate": False,
+        }, item_count=len(texts), token_count=sum(estimate_embedding_tokens(text) for text in texts), on_retry=on_retry)
+        vectors = payload.get("embeddings") if isinstance(payload, dict) else None
+        if not isinstance(vectors, list):
+            raise ModelProviderError("Ollama's embedding response did not contain an embeddings array.")
+        # Ollama returns embeddings in input order. Validate the full response
+        # before the caller can map any vector to a chunk.
+        parsed = _validate_vectors(vectors, len(texts), dimensions)
+        succeeded = True
+        return parsed
+    finally:
+        elapsed = time.monotonic() - started
+        current_app.logger.info(
+            "Ollama embedding batch finished model=%s batch_size=%s elapsed_seconds=%.2f average_seconds_per_chunk=%.2f success=%s",
+            model, len(texts), elapsed, elapsed / max(1, len(texts)), succeeded,
+        )
 
 
 def _openai_compatible_embed(texts, input_type):
@@ -429,6 +457,30 @@ def _openai_compatible_embed(texts, input_type):
     except (KeyError, TypeError, ValueError) as exc:
         raise ModelProviderError("The embedding provider response did not match the OpenAI embeddings format.") from exc
     return _validate_vectors(vectors, len(texts), int(current_app.config["RAG_EMBEDDING_DIMENSIONS"]))
+
+
+def _cloudflare_embed(texts, on_retry=None):
+    account_id = current_app.config.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    api_token = current_app.config.get("CLOUDFLARE_API_TOKEN", "")
+    model = current_app.config.get("RAG_EMBEDDING_MODEL", "@cf/qwen/qwen3-embedding-0.6b")
+    if not account_id or not api_token:
+        raise ModelProviderError(
+            "Cloudflare Workers AI is not configured. Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in the backend environment.",
+            permanent=True,
+        )
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    payload = _post_json(url, {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+    }, {"text": texts}, item_count=len(texts),
+        token_count=sum(estimate_embedding_tokens(text) for text in texts), on_retry=on_retry)
+    if isinstance(payload, dict) and payload.get("success") is False:
+        raise ModelProviderError("Cloudflare Workers AI rejected the embedding request.")
+    try:
+        vectors = payload["result"]["data"]
+    except (KeyError, TypeError) as exc:
+        raise ModelProviderError("Cloudflare Workers AI returned an unexpected embedding response.") from exc
+    return _validate_vectors(vectors, len(texts), 1024)
 
 
 def _validate_vectors(vectors, expected_count, dimensions):
@@ -457,18 +509,25 @@ def embed_texts(texts, *, input_type="document", on_retry=None):
         raise ModelProviderError(f"Configured embedding dimensions ({dimensions}) do not match the database vector column ({vector_dimensions}). Run the dimension migration before indexing.")
 
     provider = current_app.config.get("RAG_EMBEDDING_PROVIDER", "ollama")
-    if provider == "ollama":
-        ranges = embedding_batch_ranges(texts)
-    elif provider == "openai_compatible":
+    if provider in {"ollama", "cloudflare", "openai_compatible"}:
         ranges = embedding_batch_ranges(texts)
     else:
-        raise ModelProviderError("RAG_EMBEDDING_PROVIDER must be 'ollama' or 'openai_compatible'.", permanent=True)
+        raise ModelProviderError("RAG_EMBEDDING_PROVIDER must be 'ollama', 'cloudflare', or 'openai_compatible'.", permanent=True)
     vectors = []
     if provider == "ollama":
         if not embedding_is_configured():
             raise ModelProviderError("Set OLLAMA_BASE_URL and RAG_EMBEDDING_MODEL in the backend environment.")
         for start, end in ranges:
             vectors.extend(_ollama_embed(texts[start:end], on_retry=on_retry))
+        return vectors
+    if provider == "cloudflare":
+        if not embedding_is_configured():
+            raise ModelProviderError(
+                "Cloudflare Workers AI requires its account ID and API token, model @cf/qwen/qwen3-embedding-0.6b, and 1024 dimensions.",
+                permanent=True,
+            )
+        for start, end in ranges:
+            vectors.extend(_cloudflare_embed(texts[start:end], on_retry=on_retry))
         return vectors
     if provider == "openai_compatible":
         for start, end in ranges:

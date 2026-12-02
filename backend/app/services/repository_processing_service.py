@@ -245,6 +245,8 @@ def _run_knowledge_build(app, run, token):
         raise ProcessingStageError("knowledge_base", f"Knowledge indexing needs a {dimensions}-dimension database column, but PostgreSQL has {actual_dimensions}. Apply the pending embedding migration, then retry.")
     if config.get("RAG_EMBEDDING_PROVIDER") == "ollama" and not embedding_is_configured():
         raise ProcessingStageError("knowledge_base", "Ollama embeddings are not configured. Set OLLAMA_BASE_URL and RAG_EMBEDDING_MODEL in the backend environment, then restart Flask.")
+    if config.get("RAG_EMBEDDING_PROVIDER") == "cloudflare" and not embedding_is_configured():
+        raise ProcessingStageError("knowledge_base", "Cloudflare Workers AI embeddings are not configured. Check the backend account ID, API token, model, and 1024-dimension settings, then restart Flask.")
     if config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
         ollama = ollama_connection_status()
         if not ollama["connected"] or not ollama["model_available"] or not ollama["answer_model_available"]:

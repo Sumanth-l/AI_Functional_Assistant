@@ -182,6 +182,8 @@ def _run_build(app, build_id):
                 build.status, build.stage, build.progress = "waiting_for_provider", "waiting_for_embedding_provider", 25
                 if current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
                     build.error_message = "Source chunks were saved. Start Ollama and confirm OLLAMA_BASE_URL and the embedding model, then resume indexing."
+                elif current_app.config.get("RAG_EMBEDDING_PROVIDER") == "cloudflare":
+                    build.error_message = "Source chunks were saved. Configure CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, then resume indexing."
                 else:
                     build.error_message = "Source chunks were saved. Configure the selected embedding endpoint, then resume indexing."
                 build.embeddings_generated = RepositoryKnowledgeChunk.query.filter_by(build_id=build.id, embedding_status="completed").count()
@@ -232,7 +234,7 @@ def _run_build(app, build_id):
                         current_build = db.session.get(KnowledgeBaseBuild, build_id)
                         current_build.status, current_build.stage = "processing", "rate_limited"
                         current_build.error_message = (
-                            f"The local embedding provider is busy ({scope}). Retry {attempt}/{max_retries} "
+                            f"The embedding provider is busy ({scope}). Retry {attempt}/{max_retries} "
                             f"scheduled in {int(delay)} seconds."
                         )[:500]
                         current_build.worker_lease_expires_at = datetime.now(timezone.utc) + timedelta(
@@ -241,6 +243,11 @@ def _run_build(app, build_id):
 
                     vectors = embed_texts([row.search_text for row in batch], input_type="document",
                                           on_retry=report_retry)
+                    if len(vectors) != len(batch):
+                        raise ModelProviderError(
+                            "The embedding provider returned a different number of vectors than requested.",
+                            permanent=True,
+                        )
                     for row, vector in zip(batch, vectors):
                         row.embedding, row.embedding_status = vector, "completed"
                     completed_this_build += len(batch)
