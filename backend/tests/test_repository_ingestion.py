@@ -40,6 +40,13 @@ def test_path_filter_excludes_secrets_generated_and_vendor_content():
     assert ingestion._path_details("src/app.tsx")["language"] == "TypeScript"
     assert ingestion._path_details("README.md")["language"] == "Markdown"
     assert ingestion._path_details("node_modules/pkg/index.js") is None
+    assert ingestion._path_details(".agents/skills/guide.md") is None
+    assert ingestion._path_details("backend/.claude/skills/guide.md") is None
+    assert ingestion._path_details("frontend/.cursor/rules/review.mdc") is None
+    assert ingestion._path_details("tools/.devin/skills/guide.md") is None
+    assert ingestion._path_details("BACKEND/.AGENTS/skills/guide.md") is None
+    assert ingestion._path_details("src/auth/login.ts")["language"] == "TypeScript"
+    assert ingestion._path_details("services/api/prisma/schema.prisma")["language"] == "Prisma"
     assert ingestion._path_details(".env.production") is None
     assert ingestion._path_details("config/secrets.yaml") is None
     assert ingestion._path_details("src/app.generated.ts") is None
@@ -76,6 +83,10 @@ def test_ingestion_fetches_supported_text_and_reuses_unchanged_blobs(app, monkey
                 (".env", "ignored-env", b"secret"),
                 ("node_modules/lib/index.js", "ignored-node", b"ignored"),
                 ("src/app.generated.ts", "ignored-generated", b"ignored"),
+                (".agents/skills/guide.md", "ignored-agents", b"tool documentation"),
+                ("backend/.claude/skills/guide.md", "ignored-claude", b"tool documentation"),
+                ("frontend/.cursor/rules/review.md", "ignored-cursor", b"tool documentation"),
+                ("tools/.devin/skills/guide.md", "ignored-devin", b"tool documentation"),
             ]
             return {
                 "truncated": False,
@@ -102,12 +113,15 @@ def test_ingestion_fetches_supported_text_and_reuses_unchanged_blobs(app, monkey
     files = ImportedRepositoryFile.query.filter_by(repository_import_id=repository.id).order_by(ImportedRepositoryFile.path).all()
     assert repository.ingestion_status == "completed"
     assert repository.last_imported_commit_sha == "commit-one"
-    assert repository.files_discovered == 7
+    assert repository.files_discovered == 11
     assert repository.files_supported == 4
     assert repository.files_downloaded == 4
-    assert repository.files_skipped == 5
+    assert repository.files_skipped == 9
     assert repository.file_count == 2
     assert [file.path for file in files] == ["README.md", "src/main.py"]
+    assert not any("/.agents/" in file.path or "/.claude/" in file.path
+                   or "/.cursor/" in file.path or "/.devin/" in file.path for file in files)
+    assert not any(sha.startswith("ignored-") for sha in FakeGitHubClient.fetched)
     assert files[0].language == "Markdown"
     assert files[1].file_name == "main.py"
     assert files[1].branch_name == "main"

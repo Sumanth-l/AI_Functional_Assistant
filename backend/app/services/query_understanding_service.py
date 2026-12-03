@@ -1,38 +1,82 @@
-"""Small deterministic query classification and selective query expansion."""
+"""Deterministic, repository-independent intent classification and expansion."""
 import re
 
 
-QUERY_TYPES = (
-    ("user_permissions", re.compile(r"\b(role|permission|authori[sz]|access|login|auth)\b", re.I)),
-    ("api_behaviour", re.compile(r"\b(api|endpoint|route|http|request|response|status code|post|patch|delete)\b", re.I)),
-    # Include noun forms such as "creation" and gerunds such as "creating";
-    # otherwise questions like "how task creation works" fall through to the
-    # application-overview path and get README/config fallback evidence.
-    ("workflow_execution", re.compile(r"\b(workflow|flow|step|sequence|creat(?:e|es|ed|ing|ion)|updat(?:e|es|ed|ing)|assign(?:ment|ed|ing)?|submit|process)\b", re.I)),
+INTENT_PATTERNS = (
+    ("enhancement_impact", re.compile(
+        r"\b(enhanc(?:e|ement|ing)|impact analysis|impact of|change request|"
+        r"add(?:ing)? (?:a )?(?:feature|capability)|new feature|modify|extend|"
+        r"introduce|remove|refactor)\b", re.I)),
+    ("authentication", re.compile(
+        r"\b(auth(?:entication|orization)?|sign[ -]?in|sign[ -]?up|log(?:s|ged|ging)?[ -]?(?:in|out)|"
+        r"registr(?:ation|ations?)|register(?:ing|ed)?|credential|password|token refresh|refresh token|session)\b", re.I)),
+    ("permissions", re.compile(
+        r"\b(permission|authori[sz]ation|authori[sz]e|access control|role|privilege|"
+        r"allowed|forbidden|who can)\b", re.I)),
+    ("workflow_execution", re.compile(
+        r"\b(workflow|flow|steps?|sequence|end.to.end|process|how does|how do|"
+        r"how can|what happens|handled?|created?|creating|creation|updated?|updating|"
+        r"assigned?|assignment|submit(?:ted|ting)?)\b", re.I)),
+    ("business_rules", re.compile(
+        r"\b(business rule|validation|validate|constraint|requirement|eligib(?:le|ility)|"
+        r"limit|threshold|invariant|must|cannot|not allowed)\b", re.I)),
+    ("api_behaviour", re.compile(r"\b(api|endpoint|route|http|request|response|status code)\b", re.I)),
     ("database_relationships", re.compile(r"\b(database|model|schema|table|column|relationship|foreign key)\b", re.I)),
-    ("business_rules", re.compile(r"\b(rule|validat|require|must|default|allowed|constraint)\b", re.I)),
-    ("module_dependencies", re.compile(r"\b(module|depend|import|connect|integrat)\b", re.I)),
-    ("feature_functionality", re.compile(r"\b(feature|function|how\s+(?:does|do|can|is|are)|what happens|support|user can)\b", re.I)),
+    ("module_dependencies", re.compile(r"\b(module|dependenc(?:y|ies)|import|integrat(?:e|ion)|connect(?:s|ed) to)\b", re.I)),
+    ("feature_functionality", re.compile(r"\b(feature|functionality|capability|user can)\b", re.I)),
+)
+
+_AUTH_ACTIONS = (
+    (re.compile(r"\b(registr(?:ation|ations?)|register(?:ing|ed)?|sign[ -]?up|create an? account)\b", re.I),
+     "registration signup create account email password validation duplicate account password hashing user persistence"),
+    (re.compile(r"\b(log(?:s|ged|ging)?[ -]?in|sign[ -]?in|credential)\b", re.I),
+     "login sign in credentials verify password hash account lookup access token refresh token cookie session"),
+    (re.compile(r"\b(refresh|renew|expiry|expire|expired)\b", re.I),
+     "refresh token verify signature expiry stored token issue renew access token cookie session"),
+    (re.compile(r"\b(log(?:s|ged|ging)?[ -]?out|sign[ -]?out)\b", re.I),
+     "logout sign out invalidate revoke refresh token clear cookie session"),
 )
 
 
 def understand_query(question):
-    normalized = re.sub(r"\s+", " ", question).strip()
-    categories = [name for name, pattern in QUERY_TYPES if pattern.search(normalized)]
-    category = categories[0] if categories else "application_overview"
-    # Expand only questions that imply a multi-step or cross-layer trace.
-    needs_trace = bool(re.search(r"\b(how|workflow|flow|creat(?:e|es|ed|ing|ion)|updat(?:e|es|ed|ing)|assign(?:ment|ed|ing)?|handled?|end.to.end|across)\b", normalized, re.I))
-    queries = [normalized]
-    if needs_trace and len(normalized.split()) <= 24:
-        if category in {"workflow_execution", "feature_functionality"}:
-            queries.extend([f"frontend UI API route backend model {normalized}", f"business rules validation workflow {normalized}"])
-            if re.search(r"\b(assign(?:ment|ed|ing)?|assignee)\b", normalized, re.I):
-                queries.extend([f"task assigneeId selected user task form submit save {normalized}",
-                    f"task POST assigneeId references User {normalized}"])
-        elif category == "api_behaviour":
-            queries.append(f"route handler validation database model {normalized}")
-            if re.search(r"\b(creat(?:e|es|ed|ing|ion)|new|add|submit)\b", normalized, re.I):
-                queries.append(f"POST create task route validation database record {normalized}")
-        elif category == "database_relationships":
-            queries.append(f"model relationship referenced by source code {normalized}")
-    return {"normalized_query": normalized, "category": category, "queries": list(dict.fromkeys(queries))}
+    normalized = re.sub(r"\s+", " ", str(question or "")).strip()
+    intents = [name for name, pattern in INTENT_PATTERNS if pattern.search(normalized)]
+    category = intents[0] if intents else "application_overview"
+    queries = [normalized] if normalized else []
+    expansion_terms = []
+
+    if "authentication" in intents:
+        action_queries = [expansion for pattern, expansion in _AUTH_ACTIONS if pattern.search(normalized)]
+        if not action_queries:
+            action_queries = ["authentication identity account credential verification session token cookie"]
+        expansion_terms.extend(action_queries)
+        # A concise cross-layer query helps bridge the user interface and backend evidence.
+        if re.search(r"\b(workflow|flow|complete|end.to.end|how|what happens)\b", normalized, re.I):
+            expansion_terms.append("frontend form API client route controller service validation database token session")
+
+    if "permissions" in intents:
+        expansion_terms.append("role permission authorization access control policy guard middleware protected resource user action check allowed denied ownership scope")
+
+    if "business_rules" in intents:
+        expansion_terms.append("business rule validation required fields constraints eligibility limits defaults conditions invariant allowed denied error handling enforcement")
+
+    if "workflow_execution" in intents and "authentication" not in intents:
+        expansion_terms.append("frontend user action API client request route handler controller service database response workflow sequence validation business rules state changes integrations error handling")
+
+    if "enhancement_impact" in intents:
+        expansion_terms.append("change enhancement affected components modules dependencies call sites impact API routes services data models integrations configuration tests")
+
+    if category == "api_behaviour":
+        expansion_terms.append("API route handler request validation response status data persistence")
+    elif category == "database_relationships":
+        expansion_terms.append("database model fields foreign keys relationships source code")
+    elif category == "module_dependencies":
+        expansion_terms.append("module imports dependency call graph integration references")
+    elif category == "feature_functionality":
+        expansion_terms.append("user-facing feature UI behavior API implementation evidence")
+
+    # Keep calls bounded: the original question plus one intent-enriched query.
+    if expansion_terms:
+        queries.append(" ".join(dict.fromkeys(" ".join(expansion_terms).split())))
+    queries = list(dict.fromkeys(query for query in queries if query))[:2]
+    return {"normalized_query": normalized, "category": category, "intents": intents, "queries": queries}

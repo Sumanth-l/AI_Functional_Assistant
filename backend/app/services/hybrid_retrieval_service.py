@@ -10,16 +10,27 @@ from .embedding_service import ModelProviderError, embed_texts, embedding_is_con
 from .keyword_search_service import keyword_search, overview_fallback_search
 from .query_understanding_service import understand_query
 from .reranking_service import rerank_candidates, reranker_is_configured
+from .retrieval_utils import are_near_duplicate_documents, is_document_chunk
 from .vector_search_service import dense_search
 
 
 def reciprocal_rank_fusion(dense_lists, keyword_lists, *, k=60):
     merged = {}
+    document_representatives = []
     for method, lists in (("dense", dense_lists), ("keyword", keyword_lists)):
         for ranked in lists:
             for row in ranked:
                 chunk = row["chunk"]
-                item = merged.setdefault(chunk.id, {"chunk": chunk, "rrf_score": 0.0,
+                target_id = chunk.id
+                if is_document_chunk(chunk):
+                    duplicate = next((item for item in document_representatives
+                        if are_near_duplicate_documents(chunk, item)), None)
+                    if duplicate is not None:
+                        target_id = duplicate.id
+                    else:
+                        document_representatives.append(chunk)
+                item = merged.setdefault(target_id, {"chunk": chunk if target_id == chunk.id else duplicate,
+                    "rrf_score": 0.0,
                     "dense_distance": None, "keyword_score": None})
                 item["rrf_score"] += 1.0 / (k + row["rank"])
                 if method == "dense":
@@ -52,7 +63,7 @@ def search_knowledge_base(repository, build, question):
             warnings.append("Semantic retrieval is unavailable until the configured embedding endpoint is available.")
     for query in understood["queries"]:
         keyword_lists.append(keyword_search(repository.id, build.branch_name, build.commit_sha, model,
-            query, int(current_app.config["RAG_KEYWORD_CANDIDATE_COUNT"])))
+            query, int(current_app.config["RAG_KEYWORD_CANDIDATE_COUNT"]), understood.get("intents", [])))
 
     candidates = reciprocal_rank_fusion(dense_lists, keyword_lists)[:candidate_count]
     if understood["category"] != "application_overview":
@@ -65,7 +76,6 @@ def search_knowledge_base(repository, build, question):
         if implementation_candidates:
             candidates = implementation_candidates
     creation_route_ids = set()
-    assignment_evidence_ids = set()
     creation_intent = bool(re.search(r"\b(creat(?:e|es|ed|ing|ion)|new|add|submit)\b", question, re.I))
     if understood["category"] == "api_behaviour" and creation_intent:
         generic_terms = {"what", "which", "where", "when", "why", "how", "does", "the", "use", "of",
@@ -88,30 +98,6 @@ def search_knowledge_base(repository, build, question):
             if not any(item["chunk"].id == chunk.id for item in candidates):
                 candidates.insert(0, {"chunk": chunk, "rrf_score": 1.0, "dense_distance": None,
                     "keyword_score": None, "rank": 0})
-    assignment_intent = bool(re.search(r"\b(assign(?:ment|ed|ing)?|assignee)\b", question, re.I))
-    if assignment_intent:
-        assignment_chunks = RepositoryKnowledgeChunk.query.filter_by(repository_import_id=repository.id,
-            branch_name=build.branch_name, commit_sha=build.commit_sha, embedding_model=model,
-            embedding_status="completed").filter(RepositoryKnowledgeChunk.search_text.ilike("%assignee%" )).all()
-        preferred_assignment_chunks = []
-        for chunk in assignment_chunks:
-            path = (chunk.file_path or "").casefold()
-            entity = (chunk.entity_name or "").casefold()
-            if "addtaskform" in path and chunk.chunk_type in {"function", "react_component"}:
-                priority = 0
-            elif path.endswith("/taskroute.js") and chunk.chunk_type == "api_route" and entity.startswith("post "):
-                priority = 1
-            elif path.endswith("/task.js") and chunk.chunk_type == "business_rule" and "assigneeid references user" in entity:
-                priority = 2
-            else:
-                continue
-            preferred_assignment_chunks.append((priority, chunk))
-        preferred_assignment_chunks.sort(key=lambda item: (item[0], item[1].start_line or 0, item[1].id))
-        for _, chunk in preferred_assignment_chunks:
-            assignment_evidence_ids.add(chunk.id)
-            if not any(item["chunk"].id == chunk.id for item in candidates):
-                candidates.insert(0, {"chunk": chunk, "rrf_score": 1.0, "dense_distance": None,
-                    "keyword_score": None, "rank": 0})
     candidates = candidates[:candidate_count]
     overview_context_fallback = False
     # Broad overview questions often contain generic words that produce weak
@@ -131,9 +117,6 @@ def search_knowledge_base(repository, build, question):
         # Keep the explicit create handler first even when an optional
         # reranker is configured; endpoint intent is a hard retrieval signal.
         ranked.sort(key=lambda item: (item["chunk"].id not in creation_route_ids,
-            -(item.get("reranker_score") if item.get("reranker_score") is not None else item.get("rrf_score", 0))))
-    if assignment_evidence_ids:
-        ranked.sort(key=lambda item: (item["chunk"].id not in assignment_evidence_ids,
             -(item.get("reranker_score") if item.get("reranker_score") is not None else item.get("rrf_score", 0))))
     if rerank_status.get("warning"):
         warnings.append(rerank_status["warning"])

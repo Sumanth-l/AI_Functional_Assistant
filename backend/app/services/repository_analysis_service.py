@@ -15,7 +15,7 @@ from ..models import CodeEntity, ImportedRepositoryFile, RepositoryAnalysis, Rep
 
 LANGUAGE_PARSERS = {
     "Python": "python", "JavaScript": "javascript", "TypeScript": "typescript", "Java": "java",
-    "SQL": "sql", "HTML": "html", "CSS": "css",
+    "SQL": "sql", "HTML": "html", "CSS": "css", "Prisma": "prisma",
 }
 ACTIVE_ANALYSIS_STATES = {"queued", "processing"}
 AUTH_PATTERN = re.compile(r"auth|authoriz|permission|jwt|token|login|logout|role|guard", re.I)
@@ -215,6 +215,31 @@ def _parse_file(file_row):
     if language not in LANGUAGE_PARSERS:
         return [], "unsupported", "No parser is configured for this language."
     try:
+        if language == "Prisma":
+            from .prisma_schema_service import parse_prisma_schemas
+            schema = parse_prisma_schemas([file_row])
+            entities = []
+            for model in schema["models"]:
+                model_line = model["evidence"][0]["line_start"]
+                entities.append(_entity(model["name"], "database_model", model_line, model_line,
+                    {"schema_source": "prisma_schema", "mapped_name": model.get("mapped_name")}))
+                for field in model["fields"]:
+                    ref = field["evidence"][0]
+                    entities.append(_entity(f"{model['name']}.{field['name']}", "database_field",
+                        ref["line_start"], ref["line_end"], {"type": field["type"],
+                            "required": field["required"], "optional": field["optional"],
+                            "is_list": field["is_list"], "schema_source": "prisma_schema"}))
+                for relation in model["relationships"]:
+                    ref = relation["evidence"][0]
+                    entities.append(_entity(f"{relation['source_model']}.{relation['field']}->{relation['target_model']}",
+                        "database_relationship", ref["line_start"], ref["line_end"],
+                        {"cardinality": relation["cardinality"], "schema_source": "prisma_schema",
+                         "via_model": relation.get("via_model")}))
+            for enum in schema["enums"]:
+                ref = enum["evidence"][0]
+                entities.append(_entity(enum["name"], "database_enum", ref["line_start"], ref["line_end"],
+                    {"values": [item["name"] for item in enum["values"]], "schema_source": "prisma_schema"}))
+            return entities, "parsed", None
         if language == "Python":
             return _python_entities(file_row.content), "parsed", None
         return _tree_entities(language, file_row.content, file_row.path), "parsed", None

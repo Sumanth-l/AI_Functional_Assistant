@@ -1,34 +1,20 @@
 """Derive feature records from actual UI symbols, mounted routes, and model declarations."""
-import posixpath
 import re
 from collections import defaultdict
 
 from .functional_analysis_utils import evidence, module_for_path
+from .typescript_integration_service import (frontend_action_evidence, frontend_api_evidence,
+    resolve_router_mounts, trace_backend_layers)
+from .prisma_schema_service import link_prisma_database_operations, parse_prisma_schemas
 
 
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 
 
 def _route_mounts(files):
-    file_by_path = {row.path: row for row in files}
-    mounts = {}
-    mount_evidence = {}
-    entry_files = [row for row in files if row.path.endswith("index.js") or row.path.endswith("app.js") or row.path.endswith("server.js")]
-    for entry in entry_files:
-        imported = {}
-        for line_number, line in enumerate(entry.content.splitlines(), start=1):
-            require = re.search(r"(?:const|let|var)\s+(\w+)\s*=\s*require\s*\(\s*['\"]([^'\"]+)['\"]", line)
-            if require:
-                resolved = posixpath.normpath(posixpath.join(posixpath.dirname(entry.path), require.group(2)))
-                candidates = [path for path in file_by_path if path == resolved or path.startswith(resolved + ".") or path.startswith(resolved + "/index.")]
-                if candidates:
-                    imported[require.group(1)] = sorted(candidates, key=len)[0]
-            mount = re.search(r"(?:app|server)\.use\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*(\w+)", line)
-            if mount and mount.group(2) in imported:
-                target_path = imported[mount.group(2)]
-                mounts[target_path] = mount.group(1).rstrip("/")
-                mount_evidence[target_path] = evidence(entry.path, line_number, line_number, "Express router mount")
-    return mounts, mount_evidence
+    mounts = resolve_router_mounts(files)
+    return ({path: entries[0]["prefix"] for path, entries in mounts.items() if entries},
+        {path: entries[0]["evidence"] for path, entries in mounts.items() if entries})
 
 
 def _join_route(prefix, local_path):
@@ -41,9 +27,8 @@ def _join_route(prefix, local_path):
 
 
 def extract_api_endpoints(files, entities):
-    mounts, mount_evidence = _route_mounts(files)
+    mounts = resolve_router_mounts(files)
     endpoints = []
-    file_map = {row.path: row for row in files}
     for entity in entities:
         if entity.entity_type != "api_route":
             continue
@@ -51,15 +36,19 @@ def extract_api_endpoints(files, entities):
         if not match:
             continue
         local_path = match.group(2)
-        prefix = mounts.get(entity.file_path, "")
-        endpoint = {
-            "method": match.group(1).upper(), "path": _join_route(prefix, local_path),
-            "local_path": local_path, "file_path": entity.file_path,
-            "line_start": entity.line_start, "line_end": entity.line_end,
-            "mount_evidence": [mount_evidence[entity.file_path]] if entity.file_path in mount_evidence else [],
-            "evidence": [evidence(entity.file_path, entity.line_start, entity.line_end, "Extracted backend route")],
-        }
-        endpoints.append(endpoint)
+        mount_entries = mounts.get(entity.file_path) or [{"prefix": "", "evidence": []}]
+        for mounted in mount_entries:
+            endpoint = {
+                "method": match.group(1).upper(), "path": _join_route(mounted["prefix"], local_path),
+                "local_path": local_path, "file_path": entity.file_path,
+                "line_start": entity.line_start, "line_end": entity.line_end,
+                "mount_evidence": mounted["evidence"],
+                "evidence": [evidence(entity.file_path, entity.line_start, entity.line_end, "Extracted backend route")],
+            }
+            endpoint["frontend_api_evidence"] = frontend_api_evidence(files, endpoint)
+            endpoint["frontend_action_evidence"] = frontend_action_evidence(files, endpoint)
+            endpoint["backend_trace"] = trace_backend_layers(files, endpoint, entities)
+            endpoints.append(endpoint)
 
     # Fallback for parsers that did not create route entities for a file.
     known = {(item["method"], item["file_path"], item["line_start"]) for item in endpoints}
@@ -68,34 +57,22 @@ def extract_api_endpoints(files, entities):
         for line_number, line in enumerate(row.content.splitlines(), start=1):
             match = route_pattern.search(line)
             if match and (match.group(1).upper(), row.path, line_number) not in known:
-                prefix = mounts.get(row.path, "")
-                endpoints.append({"method": match.group(1).upper(), "path": _join_route(prefix, match.group(2)),
-                    "local_path": match.group(2), "file_path": row.path, "line_start": line_number,
-                    "line_end": line_number, "mount_evidence": [mount_evidence[row.path]] if row.path in mount_evidence else [],
-                    "evidence": [evidence(row.path, line_number, line_number, "Route declaration") ]})
-    return sorted(endpoints, key=lambda item: (item["path"], item["method"], item["file_path"], item["line_start"]))
+                mount_entries = mounts.get(row.path) or [{"prefix": "", "evidence": []}]
+                for mounted in mount_entries:
+                    endpoint = {"method": match.group(1).upper(), "path": _join_route(mounted["prefix"], match.group(2)),
+                        "local_path": match.group(2), "file_path": row.path, "line_start": line_number,
+                        "line_end": line_number, "mount_evidence": mounted["evidence"],
+                        "evidence": [evidence(row.path, line_number, line_number, "Route declaration")]}
+                    endpoint["frontend_api_evidence"] = frontend_api_evidence(files, endpoint)
+                    endpoint["frontend_action_evidence"] = frontend_action_evidence(files, endpoint)
+                    endpoint["backend_trace"] = trace_backend_layers(files, endpoint, entities)
+                    endpoints.append(endpoint)
+    endpoints = sorted(endpoints, key=lambda item: (item["path"], item["method"], item["file_path"], item["line_start"]))
+    return link_prisma_database_operations(endpoints, files)
 
 
 def _frontend_api_evidence(files, endpoint):
-    match_path = endpoint["path"].replace(":id", "")
-    values = []
-    method = endpoint["method"].lower()
-    method_patterns = {
-        "get": r"(?:api|client|http)\.(?:get|request)|fetch\s*\(",
-        "post": r"(?:api|client|http)\.(?:post|request)|fetch\s*\(",
-        "put": r"(?:api|client|http)\.(?:put|request)|fetch\s*\(",
-        "patch": r"(?:api|client|http)\.(?:patch|request)|fetch\s*\(",
-        "delete": r"(?:api|client|http)\.(?:delete|request)|fetch\s*\(",
-    }
-    route_segment = match_path.rstrip("/").split("/")[-1]
-    for row in files:
-        if not (row.path.startswith("client/") or row.path.startswith("frontend/")):
-            continue
-        for line_number, line in enumerate(row.content.splitlines(), start=1):
-            normalized_line = re.sub(r"\$\{[^}]+\}", ":id", line)
-            if re.search(method_patterns[method], line, re.I) and route_segment and route_segment in normalized_line:
-                values.append(evidence(row.path, line_number, line_number, f"Frontend {method.upper()} API request"))
-    return values
+    return frontend_api_evidence(files, endpoint)
 
 
 def _model_definitions(files):
@@ -129,7 +106,8 @@ def _model_definitions(files):
             models.append({"name": model_name, "file_path": row.path, "fields": fields, "evidence": [model_evidence],
                 "relationships": [{"field": field["name"], "target_model": field["reference"], "evidence": field["evidence"]}
                                   for field in fields if field.get("reference")]})
-    return models
+    prisma = parse_prisma_schemas(files)
+    return models + prisma["models"]
 
 
 def _object_fields(content):
@@ -183,7 +161,12 @@ def analyze_features(files, modules, entities, rules):
         else:
             display = "Task management" if resource == "task" else "User directory and administration"
         paths = {item["file_path"] for item in resource_endpoints}
-        matching_models = [model for model in models if model["name"].casefold() == resource or model["name"].casefold().startswith(resource)]
+        endpoint_model_names = {operation.get("model_name", "").casefold()
+            for endpoint in resource_endpoints
+            for operation in (endpoint.get("backend_trace") or {}).get("database_operations", [])
+            if operation.get("orm") == "prisma"}
+        matching_models = [model for model in models if model["name"].casefold() == resource or
+            model["name"].casefold().startswith(resource) or model["name"].casefold() in endpoint_model_names]
         if resource == "task" and not matching_models:
             matching_models = [model for model in models if model["name"].casefold() == "task"]
         if resource == "user" and not matching_models:
@@ -211,14 +194,28 @@ def analyze_features(files, modules, entities, rules):
             description = f"The source exposes the listed {display.lower()} API operations and the related user interface, if present."
 
         source_evidence = []
+        backend_components = []
         for item in resource_endpoints:
             source_evidence.extend(item["evidence"])
             source_evidence.extend(item["mount_evidence"])
             source_evidence.extend(_frontend_api_evidence(files, item))
+            source_evidence.extend(item.get("frontend_action_evidence", []))
+            trace = item.get("backend_trace") or {}
+            for layer in ("controllers", "services", "database_operations"):
+                for component in trace.get(layer, []):
+                    source_evidence.append(component["evidence"])
+                    if layer != "database_operations":
+                        component_type = "controller" if layer == "controllers" else "service"
+                        backend_components.append({"name": component["name"], "file_path": component["file_path"],
+                            "component_type": component_type})
         for component in components_by_resource.get(resource, []):
             source_evidence.append(evidence(component["file_path"], component["line_start"], component["line_end"], "Frontend component or feature function"))
         for model in matching_models:
             source_evidence.extend(model["evidence"])
+            source_evidence.extend(field_evidence for field in model.get("fields", [])
+                for field_evidence in field.get("evidence", []))
+            source_evidence.extend(relation_evidence for relation in model.get("relationships", [])
+                for relation_evidence in relation.get("evidence", []))
 
         # Add visible screen/form files even when component symbol names do not match the resource.
         for row in files:
@@ -252,7 +249,8 @@ def analyze_features(files, modules, entities, rules):
             "module_id": module.id if module else None, "user_actions": user_actions,
             "frontend_components": frontend_components,
             "api_endpoints": resource_endpoints,
-            "backend_services": [{"name": "Express route handlers", "file_path": path} for path in sorted(paths)],
+            "backend_services": (backend_components or
+                [{"name": "Route handler", "file_path": path, "component_type": "route_handler"} for path in sorted(paths)]),
             "database_models": matching_models, "validations": sorted(set(validations)),
             "evidence": _unique_evidence(source_evidence), "evidence_status": "confirmed", "confidence": 1.0,
         })

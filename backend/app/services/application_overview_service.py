@@ -2,6 +2,7 @@
 import re
 
 from .functional_analysis_utils import evidence
+from .prisma_schema_service import parse_prisma_schemas
 
 
 def _evidence_from_tokens(files, tokens):
@@ -50,8 +51,12 @@ def analyze_application_overview(repository, files, modules, features, relations
         related_features = [item["name"] for item in features if any(
             value.get("name", "").casefold() == model["name"].casefold() for value in item.get("database_models", []))]
         model_summaries.append({"name": model["name"], "description": f"{model['name']} data model declared in the source.",
+            "schema_source": model.get("schema_source", "source_model"),
+            "mapped_name": model.get("mapped_name"), "primary_key": model.get("primary_key", []),
+            "unique_constraints": model.get("unique_constraints", []), "indexes": model.get("indexes", []),
             "fields": model.get("fields", []), "relationships": model.get("relationships", []),
             "features": related_features, "evidence": model.get("evidence", [])})
+    prisma_schema = parse_prisma_schemas(files)
     return {
         "application_purpose": purpose,
         "business_domain": domain,
@@ -63,6 +68,8 @@ def analyze_application_overview(repository, files, modules, features, relations
         "module_interactions": interactions,
         "external_integrations": integration_items,
         "database_models": model_summaries,
+        "database_enums": prisma_schema["enums"],
+        "database_relationships": prisma_schema["relationships"],
         "user_roles": role_summary.get("roles", []),
         "authorization_finding": role_summary.get("role_finding"),
         "authentication_finding": role_summary.get("authentication_finding"),

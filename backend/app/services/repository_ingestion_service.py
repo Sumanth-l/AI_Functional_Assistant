@@ -26,11 +26,13 @@ SOURCE_LANGUAGES = {
     ".sql": "SQL",
     ".yml": "YAML",
     ".yaml": "YAML",
+    ".prisma": "Prisma",
 }
 
 SKIP_DIRECTORIES = {
     ".git", ".venv", "venv", "node_modules", "__pycache__", "dist", "build",
     "coverage", ".next", ".nuxt", ".pytest_cache", ".mypy_cache", ".tox",
+    ".agents", ".claude", ".cursor", ".devin",
 }
 SECRET_FILE_NAMES = {
     ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519", "credentials",
