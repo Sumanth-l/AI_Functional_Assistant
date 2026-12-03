@@ -331,9 +331,10 @@ def _http_error_message(status, provider):
     return f"{provider} embedding request failed (HTTP {status})."
 
 
-def _post_json(url, headers, body, *, item_count=1, token_count=1, on_retry=None):
-    retries = embedding_request_max_retries()
-    timeout = embedding_request_timeout_seconds()
+def _post_json(url, headers, body, *, item_count=1, token_count=1, on_retry=None,
+        timeout_override=None, retries_override=None):
+    retries = embedding_request_max_retries() if retries_override is None else max(0, int(retries_override))
+    timeout = embedding_request_timeout_seconds() if timeout_override is None else max(1, int(timeout_override))
     provider_name = {
         "ollama": "Ollama",
         "cloudflare": "Cloudflare Workers AI",
@@ -402,7 +403,17 @@ def _post_json(url, headers, body, *, item_count=1, token_count=1, on_retry=None
             raise ModelProviderError(f"{provider_name} timed out after configured retries.") from exc
         except requests.RequestException as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)
-            if (status in TRANSIENT_HTTP_STATUSES or status is None) and attempt < retries:
+            failure_kind = ("proxy" if isinstance(exc, requests.exceptions.ProxyError) else
+                "connect_timeout" if isinstance(exc, requests.exceptions.ConnectTimeout) else
+                "connection" if isinstance(exc, requests.exceptions.ConnectionError) else "request")
+            current_app.logger.warning(
+                "Embedding network failure provider=%s model=%s exception_type=%s failure_kind=%s attempt=%s/%s elapsed_seconds=%.2f",
+                provider_name, current_app.config.get("RAG_EMBEDDING_MODEL", "configured"),
+                type(exc).__name__, failure_kind, attempt + 1, retries + 1,
+                time.monotonic() - request_started,
+            )
+            retryable_network = status is None and not isinstance(exc, requests.exceptions.ProxyError)
+            if (status in TRANSIENT_HTTP_STATUSES or retryable_network) and attempt < retries:
                 time.sleep(_retry_delay(response, attempt))
                 continue
             if status:
@@ -410,7 +421,12 @@ def _post_json(url, headers, body, *, item_count=1, token_count=1, on_retry=None
             elif current_app.config.get("RAG_EMBEDDING_PROVIDER") == "ollama":
                 message = "Ollama could not be reached after configured retries. Start Ollama and check OLLAMA_BASE_URL."
             elif current_app.config.get("RAG_EMBEDDING_PROVIDER") == "cloudflare":
-                message = "Cloudflare Workers AI could not be reached after configured retries. Check backend outbound network access and Cloudflare configuration."
+                if failure_kind == "proxy":
+                    message = "Cloudflare Workers AI could not be reached because the configured outbound proxy rejected the request. Check backend proxy/network settings."
+                elif failure_kind == "connect_timeout":
+                    message = "Cloudflare Workers AI connection timed out after configured retries. Check backend outbound network access."
+                else:
+                    message = "Cloudflare Workers AI could not be reached after configured retries. Check backend DNS, outbound network access, and proxy settings."
             else:
                 message = f"{provider_name} could not be reached after configured retries. Check the embedding endpoint configuration."
             raise ModelProviderError(message, permanent=bool(status and status not in TRANSIENT_HTTP_STATUSES)) from exc
@@ -459,7 +475,7 @@ def _openai_compatible_embed(texts, input_type):
     return _validate_vectors(vectors, len(texts), int(current_app.config["RAG_EMBEDDING_DIMENSIONS"]))
 
 
-def _cloudflare_embed(texts, on_retry=None):
+def _cloudflare_embed(texts, on_retry=None, *, is_query=False):
     account_id = current_app.config.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
     api_token = current_app.config.get("CLOUDFLARE_API_TOKEN", "")
     model = current_app.config.get("RAG_EMBEDDING_MODEL", "@cf/qwen/qwen3-embedding-0.6b")
@@ -473,7 +489,9 @@ def _cloudflare_embed(texts, on_retry=None):
         "Authorization": f"Bearer {api_token}",
         "Content-Type": "application/json",
     }, {"text": texts}, item_count=len(texts),
-        token_count=sum(estimate_embedding_tokens(text) for text in texts), on_retry=on_retry)
+        token_count=sum(estimate_embedding_tokens(text) for text in texts), on_retry=on_retry,
+        timeout_override=(current_app.config.get("RAG_QUERY_EMBEDDING_TIMEOUT_SECONDS", 10) if is_query else None),
+        retries_override=(current_app.config.get("RAG_QUERY_EMBEDDING_MAX_RETRIES", 1) if is_query else None))
     if isinstance(payload, dict) and payload.get("success") is False:
         raise ModelProviderError("Cloudflare Workers AI rejected the embedding request.")
     try:
@@ -527,7 +545,7 @@ def embed_texts(texts, *, input_type="document", on_retry=None):
                 permanent=True,
             )
         for start, end in ranges:
-            vectors.extend(_cloudflare_embed(texts[start:end], on_retry=on_retry))
+            vectors.extend(_cloudflare_embed(texts[start:end], on_retry=on_retry, is_query=input_type == "query"))
         return vectors
     if provider == "openai_compatible":
         for start, end in ranges:

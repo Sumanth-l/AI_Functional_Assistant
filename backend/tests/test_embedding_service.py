@@ -254,6 +254,33 @@ def test_cloudflare_connection_failure_has_provider_specific_guidance(app, monke
         assert "Start Ollama" not in str(exc.value)
 
 
+def test_cloudflare_query_embeddings_use_bounded_timeout_and_safe_proxy_diagnostics(app, monkeypatch, caplog):
+    with app.app_context():
+        app.config.update(RAG_EMBEDDING_PROVIDER="cloudflare",
+            RAG_EMBEDDING_MODEL="@cf/qwen/qwen3-embedding-0.6b",
+            RAG_EMBEDDING_DIMENSIONS=1024, RAG_VECTOR_DIMENSIONS=1024,
+            CLOUDFLARE_ACCOUNT_ID="test-account", CLOUDFLARE_API_TOKEN="never-log-this-token",
+            RAG_QUERY_EMBEDDING_TIMEOUT_SECONDS=4, RAG_QUERY_EMBEDDING_MAX_RETRIES=1,
+            RAG_EMBEDDING_RETRY_BASE_SECONDS=0, RAG_EMBEDDING_RETRY_MAX_SECONDS=0,
+            RAG_EMBEDDING_MIN_REQUEST_INTERVAL_SECONDS=0)
+        calls = []
+
+        def fail(url, **kwargs):
+            calls.append((url, kwargs))
+            raise requests.exceptions.ProxyError("proxy URL contains sensitive test text")
+
+        monkeypatch.setattr("app.services.embedding_service.requests.post", fail)
+        monkeypatch.setattr("app.services.embedding_service.time.sleep", lambda *_a: None)
+        with pytest.raises(ModelProviderError, match="outbound proxy"):
+            embed_texts(["How does sendMessage work?"], input_type="query")
+
+        assert len(calls) == 1
+        assert all(kwargs["timeout"] == 4 for _, kwargs in calls)
+        assert "never-log-this-token" not in caplog.text
+        assert "sensitive test text" not in caplog.text
+        assert "exception_type=ProxyError" in caplog.text
+
+
 def test_cloudflare_retries_transient_api_errors_and_validates_dimensions(app, monkeypatch):
     with app.app_context():
         app.config.update(RAG_EMBEDDING_PROVIDER="cloudflare",

@@ -15,6 +15,14 @@ IMPLEMENTATION_CHUNK_TYPES = {
     "authentication", "middleware", "database_model", "model", "business_rule", "workflow",
     "workflow_step", "functional_feature", "module_relationship", "user_role",
 }
+CODE_IMPLEMENTATION_CHUNK_TYPES = {
+    "api_route", "function", "method", "class", "react_component", "controller", "service",
+    "authentication", "middleware", "database_model", "database_table", "database_relationship",
+}
+FUNCTIONAL_SUMMARY_CHUNK_TYPES = {
+    "workflow", "workflow_step", "functional_feature", "module_relationship", "user_role",
+    "business_rule", "application_overview",
+}
 FOCUSED_INTENTS = {
     "authentication", "permissions", "workflow_execution", "business_rules", "enhancement_impact",
     "api_behaviour", "database_relationships", "module_dependencies", "feature_functionality",
@@ -34,26 +42,36 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 
 def is_document_chunk(chunk):
-    path = (getattr(chunk, "file_path", None) or "").casefold()
+    path = ((chunk.get("file_path") if isinstance(chunk, dict) else getattr(chunk, "file_path", None)) or "").casefold()
     return PurePosixPath(path).suffix in DOCUMENT_EXTENSIONS
 
 
 def is_application_source_chunk(chunk):
-    path = (getattr(chunk, "file_path", None) or "").casefold()
+    getter = chunk.get if isinstance(chunk, dict) else lambda key, default=None: getattr(chunk, key, default)
+    path = (getter("file_path") or "").casefold()
     return (PurePosixPath(path).suffix in SOURCE_EXTENSIONS
-            or (getattr(chunk, "chunk_type", None) or "").casefold() in IMPLEMENTATION_CHUNK_TYPES)
+            or (getter("chunk_type") or "").casefold() in IMPLEMENTATION_CHUNK_TYPES)
 
 
 def lexical_terms(query):
     """Drop question boilerplate while keeping meaningful short identifiers."""
-    values = list(dict.fromkeys(token.casefold() for token in _WORD_RE.findall(query or "")))
+    text = query or ""
+    # Preserve whole camelCase identifiers (sendMessage) and also add their
+    # natural-language pieces (send, message), which match source and TS lexemes.
+    expanded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    values = list(dict.fromkeys(token.casefold() for token in
+        (_WORD_RE.findall(text) + _WORD_RE.findall(expanded))))
     return [value for value in values if len(value) > 1 and value not in QUERY_STOPWORDS]
 
 
 def keyword_relevance(raw_score, chunk, query, intent=None):
     """Blend full-text score with informative-term coverage and source evidence quality."""
     terms = lexical_terms(query)
-    text = f"{getattr(chunk, 'search_text', '') or ''} {getattr(chunk, 'entity_name', '') or ''} {getattr(chunk, 'file_path', '') or ''}".casefold()
+    file_path = getattr(chunk, "file_path", None) or ""
+    entity_name = getattr(chunk, "entity_name", None) or ""
+    chunk_type = (getattr(chunk, "chunk_type", None) or "").casefold()
+    text = f"{getattr(chunk, 'search_text', '') or ''} {entity_name} {file_path}".casefold()
+    identity_text = f"{entity_name} {file_path}".casefold()
     matches = [term for term in terms if term in text]
     # Long/specific terms carry more signal than common repository vocabulary.
     term_score = sum((0.2 if term in LOW_INFORMATION_TERMS else 1.0 if len(term) >= 6 else 0.55)
@@ -61,14 +79,27 @@ def keyword_relevance(raw_score, chunk, query, intent=None):
     if terms:
         term_score += 0.7 * len(matches) / len(terms)
     value = 0.08 * min(max(raw_score, 0), 10) + term_score
+    identity_matches = [term for term in terms if term in identity_text]
+    value += sum(1.4 if len(term) >= 5 else 0.7 for term in identity_matches)
     intent_names = {intent} if isinstance(intent, str) else set(intent or [])
     focused = bool(intent_names & FOCUSED_INTENTS)
-    if focused and is_application_source_chunk(chunk):
-        value += 1.75
+    if focused and chunk_type in CODE_IMPLEMENTATION_CHUNK_TYPES:
+        value += 3.5
+    elif focused and chunk_type in FUNCTIONAL_SUMMARY_CHUNK_TYPES:
+        value += 0.35
+    elif focused and is_application_source_chunk(chunk):
+        value += 1.25
     elif focused and is_document_chunk(chunk):
-        value -= 0.8
-    if (getattr(chunk, "chunk_type", None) or "").casefold() in IMPLEMENTATION_CHUNK_TYPES:
-        value += 0.25
+        value -= 1.25
+    if chunk_type in CODE_IMPLEMENTATION_CHUNK_TYPES:
+        value += 0.7
+    elif chunk_type in FUNCTIONAL_SUMMARY_CHUNK_TYPES:
+        value -= 0.5
+    # Generated application summaries and lockfiles often repeat broad feature
+    # descriptions. Their path/type should not outrank concrete implementation.
+    path = file_path.casefold()
+    if path.endswith(("package-lock.json", "yarn.lock", "pnpm-lock.yaml")):
+        value -= 2.0
     return value
 
 

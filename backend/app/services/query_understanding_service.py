@@ -37,6 +37,22 @@ _AUTH_ACTIONS = (
      "logout sign out invalidate revoke refresh token clear cookie session"),
 )
 
+# Domain vocabularies are added only when the user's question signals that
+# domain. Keeping these bounded makes the original wording remain the primary
+# retrieval signal while bridging natural language to common code identifiers.
+_DOMAIN_EXPANSIONS = (
+    (re.compile(r"\b(message|messaging|chat|conversation|real[ -]?time|socket(?:\.io)?)\b", re.I),
+     "sendMessage receiveMessage message controller message route message service socket.emit socket.on newMessage subscribeToMessages conversation sender recipient message model persist message broadcast emit event frontend chat component socket client"),
+    (re.compile(r"\b(notification|notify|alert|delivery)\b", re.I),
+     "notification dispatcher notification service notification model delivery provider send notification event subscription push email status"),
+    (re.compile(r"\b(file|upload|attachment|document)\b", re.I),
+     "file upload multipart form storage object key attachment metadata validation size type signed URL download"),
+    (re.compile(r"\b(database|persist|stored|storage|record|model|schema|relationship)\b", re.I),
+     "database model schema table fields create read update delete query transaction relationship foreign key persistence"),
+    (re.compile(r"\b(api|endpoint|route|request|response|client)\b", re.I),
+     "frontend API client fetch axios apiRequest HTTP method route registration controller handler response status"),
+)
+
 
 def understand_query(question):
     normalized = re.sub(r"\s+", " ", str(question or "")).strip()
@@ -65,6 +81,10 @@ def understand_query(question):
 
     if "enhancement_impact" in intents:
         expansion_terms.append("change enhancement affected components modules dependencies call sites impact API routes services data models integrations configuration tests")
+
+    for pattern, expansion in _DOMAIN_EXPANSIONS:
+        if pattern.search(normalized):
+            expansion_terms.append(expansion)
 
     if category == "api_behaviour":
         expansion_terms.append("API route handler request validation response status data persistence")

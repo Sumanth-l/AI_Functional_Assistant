@@ -10,7 +10,8 @@ from .embedding_service import ModelProviderError, embed_texts, embedding_is_con
 from .keyword_search_service import keyword_search, overview_fallback_search
 from .query_understanding_service import understand_query
 from .reranking_service import rerank_candidates, reranker_is_configured
-from .retrieval_utils import are_near_duplicate_documents, is_document_chunk
+from .retrieval_utils import (are_near_duplicate_documents, is_application_source_chunk,
+    is_document_chunk, lexical_terms)
 from .vector_search_service import dense_search
 
 
@@ -42,11 +43,75 @@ def reciprocal_rank_fusion(dense_lists, keyword_lists, *, k=60):
     return sorted(merged.values(), key=lambda item: (-item["rrf_score"], item["chunk"].id))
 
 
+_GENERIC_EVIDENCE_TERMS = {
+    "action", "api", "application", "backend", "business", "call", "client", "code",
+    "component", "controller", "create", "database", "endpoint", "event", "feature",
+    "file", "flow", "frontend", "function", "handler", "implementation", "integration",
+    "model", "module", "process", "request", "response", "route", "service", "system",
+    "receive", "real", "time", "another", "sends", "user", "workflow", "workflows",
+}
+
+
+def evaluate_evidence(question, query_variants, hits):
+    """Classify evidence conservatively; retrieval rank alone is not proof."""
+    if not hits:
+        return "none"
+    question_terms = lexical_terms(question)
+    expanded_terms = lexical_terms(" ".join(query_variants or []))
+    discriminators = {term for term in expanded_terms if term not in _GENERIC_EVIDENCE_TERMS
+        and len(term) >= 4}
+    discriminators.update(term for term in question_terms if term not in _GENERIC_EVIDENCE_TERMS
+        and len(term) >= 4)
+    identifiers = {term.casefold() for term in re.findall(
+        r"\b(?:[A-Za-z]+[A-Z][A-Za-z0-9]*|[A-Za-z0-9]+_[A-Za-z0-9_]+)\b", question)}
+    direct = [item for item in hits if item.get("retrieval_relationship", "direct_match") == "direct_match"]
+    best_partial = False
+    best_strong = False
+    for item in direct:
+        text = " ".join(str(item.get(key) or "") for key in
+            ("file_path", "entity_name", "chunk_type", "original_content")).casefold()
+        matched = {term for term in discriminators if term in text}
+        exact_identifier = any(identifier in text for identifier in identifiers)
+        source = is_application_source_chunk(item)
+        keyword_score = float(item.get("keyword_score") or 0)
+        distance = item.get("dense_distance")
+        semantic_match = distance is not None and float(distance) <= 0.28
+        if source and (exact_identifier or (len(matched) >= 2 and
+                (keyword_score >= 2.5 or semantic_match))):
+            best_strong = True
+        if source and len(matched) >= 1 and (keyword_score >= 2.25 or semantic_match):
+            best_partial = True
+    return "strong" if best_strong else "partial" if best_partial else "weak"
+
+
+def workflow_evidence_gaps(question, hits):
+    """Report requested workflow layers not actually represented in evidence."""
+    if not re.search(r"\b(complete|entire|full|end.to.end|trace|through)\b", question or "", re.I):
+        return []
+    text = " ".join(" ".join(str(item.get(key) or "") for key in
+        ("file_path", "chunk_type", "entity_name", "original_content")) for item in hits).casefold()
+    requested = []
+    if re.search(r"\b(frontend|front end|client|screen|browser)\b", question, re.I):
+        requested.append(("frontend_action", bool(re.search(r"frontend|client|components?|pages?/|ui/|browser", text))))
+    if re.search(r"\b(backend|api|endpoint|route|controller|service)\b", question, re.I):
+        requested.append(("backend_request_handling", bool(re.search(r"backend|server|api|route|controller|service|/api/|http", text))))
+    if re.search(r"\b(socket(?:\.io)?|real[ -]?time|websocket|live delivery)\b", question, re.I):
+        requested.append(("real_time_delivery", bool(re.search(r"socket|websocket|\.emit|\.on\b|newmessage|subscribe", text))))
+    if re.search(r"\b(database|stored|storage|persist(?:ed|ence)?)\b", question, re.I):
+        persistence_evidence = (re.search(r"database_model|database_table", text)
+            or re.search(r"(?:\.save|\.create|\.insert|\.upsert|\.execute)\s*\(|insert\s+into|prisma\.[a-z_]+|db\.session", text))
+        requested.append(("database_persistence", bool(persistence_evidence)))
+    if re.search(r"\b(receiv(?:e|ing)|recipient|receiver|deliver(?:y|ed))\b", question, re.I):
+        requested.append(("receiving_side", bool(re.search(r"recipient|receiver|receiv|newmessage|subscribe|socket\.on|listener", text))))
+    return [name for name, present in requested if not present]
+
+
 def search_knowledge_base(repository, build, question):
     understood = understand_query(question)
     model = build.embedding_model
     dense_lists, keyword_lists = [], []
     warnings = []
+    semantic_search_completed = False
     candidate_count = int(current_app.config["RAG_RERANK_CANDIDATE_COUNT"])
     if embedding_is_configured():
         try:
@@ -54,6 +119,7 @@ def search_knowledge_base(repository, build, question):
             for vector in vectors:
                 dense_lists.append(dense_search(repository.id, build.branch_name, build.commit_sha, model,
                     vector, int(current_app.config["RAG_DENSE_CANDIDATE_COUNT"])))
+            semantic_search_completed = True
         except ModelProviderError as exc:
             warnings.append(str(exc))
     else:
@@ -121,29 +187,37 @@ def search_knowledge_base(repository, build, question):
     if rerank_status.get("warning"):
         warnings.append(rerank_status["warning"])
     # Source-path diversity prevents one large router/model file from taking every context slot.
-    diverse, seen_sources = [], set()
+    diverse, source_counts = [], {}
     for item in ranked:
         chunk = item["chunk"]
         source_key = chunk.file_path or f"{chunk.chunk_type}:{chunk.entity_name}"
-        if source_key in seen_sources:
+        per_source_limit = max(1, int(current_app.config.get("RAG_MAX_DIRECT_CHUNKS_PER_FILE", 2)))
+        if source_counts.get(source_key, 0) >= per_source_limit:
             continue
-        seen_sources.add(source_key)
+        source_counts[source_key] = source_counts.get(source_key, 0) + 1
         diverse.append(item)
-        if len(diverse) >= int(current_app.config["RAG_FINAL_CONTEXT_COUNT"]):
+        if len(diverse) >= int(current_app.config["RAG_RERANK_CANDIDATE_COUNT"]):
             break
     ranked = diverse
     context = reconstruct_context(build, ranked,
         max_chunks=int(current_app.config["RAG_FINAL_CONTEXT_COUNT"]),
-        max_tokens=int(current_app.config["RAG_CONTEXT_MAX_TOKENS"]))
+        max_tokens=int(current_app.config["RAG_CONTEXT_MAX_TOKENS"]),
+        question=question, intents=understood["intents"], query_variants=understood["queries"])
     if overview_context_fallback:
         for item in context:
             item["retrieval_relationship"] = "overview_context"
     hits = []
     for item in context:
         hits.append(item)
-    has_direct_evidence = any(item.get("retrieval_relationship") == "direct_match" for item in hits)
+    evidence_strength = evaluate_evidence(question, understood["queries"], hits)
+    evidence_gaps = workflow_evidence_gaps(question, hits)
+    if evidence_strength == "strong" and evidence_gaps:
+        evidence_strength = "partial"
     overview_has_context = understood["category"] == "application_overview" and overview_context_fallback and bool(hits)
-    insufficient_evidence = not (has_direct_evidence or overview_has_context)
+    insufficient_evidence = evidence_strength in {"none", "weak"} and not overview_has_context
+    for item in hits:
+        item["evidence_strength"] = "sufficient" if overview_has_context else evidence_strength
+        item["evidence_gaps"] = evidence_gaps
     answer, answer_error = None, None
     if insufficient_evidence:
         answer = insufficient_evidence_answer()
@@ -156,17 +230,20 @@ def search_knowledge_base(repository, build, question):
             warnings.append(answer_error)
             current_app.logger.warning("Repository answer generation unavailable repository_id=%s error_type=%s reason=%s",
                 repository.id, type(exc).__name__, str(exc))
-    current_app.logger.info("Repository question completed repository_id=%s commit=%s category=%s mode=%s candidates=%s evidence=%s answer_generated=%s",
-        repository.id, build.commit_sha, understood["category"], "hybrid" if dense_lists else "keyword_only",
-        len(candidates), len(hits), bool(answer))
+    current_app.logger.info("Repository question completed repository_id=%s commit=%s category=%s mode=%s evidence_strength=%s candidates=%s evidence=%s answer_generated=%s",
+        repository.id, build.commit_sha, understood["category"], "hybrid" if semantic_search_completed else "keyword_only",
+        "sufficient" if overview_has_context else evidence_strength, len(candidates), len(hits), bool(answer))
     return {"question": question, "answer": answer, "answer_error": answer_error,
         "query_category": understood["category"],
         "query_variants": len(understood["queries"]), "repository_id": repository.id,
         "project_id": repository.project_id, "commit_sha": build.commit_sha, "branch_name": build.branch_name,
-        "retrieval_mode": "hybrid" if dense_lists else "keyword_only",
+        "retrieval_mode": "hybrid" if semantic_search_completed else "keyword_only",
         "embedding_model": model, "reranker_model": rerank_status["model"],
         "reranker_used": rerank_status["used"], "candidate_count": len(candidates),
         "insufficient_evidence": insufficient_evidence,
+        "evidence_strength": "sufficient" if overview_has_context else evidence_strength,
+        "evidence_gaps": evidence_gaps,
+        "semantic_fallback_reason": warnings[0] if not semantic_search_completed and warnings else None,
         "message": ("No direct keyword match was found; showing repository source context instead." if overview_context_fallback
             else "No indexed evidence matched this question for the selected repository commit." if not hits else None),
         "warnings": warnings, "results": hits}
