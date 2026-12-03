@@ -180,27 +180,22 @@ export default function GitHubIntegration() {
     return searchMatch && visibilityMatch;
   }), [repositories, search, visibility]);
   const parsedRepositoryUrl = useMemo(() => parseGitHubRepositoryUrl(repositoryUrl), [repositoryUrl]);
-  const repositoryMetadata = validationResult || savedRepositories[0];
+  const repositoryMetadata = validationResult;
   const activeSavedRepository = savedRepositories.find((item) => item.id === activeSavedRepositoryId);
 
   return (
-    <WorkspaceShell activeNav="GitHub" breadcrumb="GitHub integration">
-      <div className="page-content github-page">
-        <section className="welcome-row github-welcome">
-          <div><div className="eyebrow">INTEGRATIONS</div><h1>GitHub</h1><p>Connect repositories and save their metadata to your account.</p></div>
+    <WorkspaceShell githubConnection={connection}>
+      <div className="page-content github-page workspace-content">
+        <section className="welcome-row github-welcome workspace-hero">
+          <div><div className="eyebrow">REPOSITORY WORKSPACE</div><h1>{connection?.connected ? 'Understand your codebase' : 'Turn your repository into answers'}</h1><p>Connect a GitHub repository. We’ll map its structure and functionality so your team can ask better questions.</p></div>
           {connection?.connected && <button className="secondary-button" type="button" onClick={handleDisconnect}><Unplug size={14} /> Disconnect</button>}
         </section>
         {error && <div className="project-alert" role="alert">{error}<button type="button" onClick={loadStatus}>Retry</button></div>}
         {notice && <div className="project-success" role="status">{notice}<button className="notice-dismiss" type="button" aria-label="Dismiss message" onClick={() => setNotice('')}>×</button></div>}
         {loading ? <div className="project-state"><span className="loading-spinner" /> Checking GitHub connection…</div> : connection?.connected ? <>
-          <section className="github-connected-card panel">
-            <div className="github-connected-avatar">{connection.account?.avatar_url ? <img src={connection.account.avatar_url} alt="" /> : <Github size={22} />}</div>
-            <div className="github-connected-copy"><span className="github-connected-label">CONNECTED ACCOUNT</span><strong>@{connection.account?.login}</strong><small>GitHub account authorization is active.</small></div>
-            <div className="github-repo-total"><strong>{connection.repository_count}</strong><span>accessible repositories</span></div>
-            <span className="status-pill status-connected">Connected</span>
-          </section>
+          <div className="workspace-connection-summary"><span className="workspace-connected-dot" /> GitHub connected <span className="workspace-summary-separator">·</span> {connection.repository_count} repositories available</div>
           <section className="github-list-section">
-            <div className="github-list-heading"><div><div className="panel-kicker">REPOSITORIES</div><h2>Choose a repository</h2></div><button className="secondary-button" type="button" onClick={() => loadRepositories()} disabled={loadingRepos}><RefreshCw size={14} className={loadingRepos ? 'spin' : ''} /> Refresh</button></div>
+            <div className="github-list-heading"><div><div className="panel-kicker">STEP 1 · SELECT</div><h2>Choose a repository</h2></div><button className="secondary-button" type="button" onClick={() => loadRepositories()} disabled={loadingRepos}><RefreshCw size={14} className={loadingRepos ? 'spin' : ''} /> Refresh</button></div>
             <div className="github-toolbar"><div className="project-search"><Search size={16} /><input aria-label="Search repositories" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search repositories" /></div><select aria-label="Filter by visibility" value={visibility} onChange={(event) => setVisibility(event.target.value)}><option value="all">All visibility</option><option value="public">Public</option><option value="private">Private</option></select><span>{repositories.length} loaded</span></div>
             {loadingRepos && repositories.length === 0 ? <div className="project-state"><span className="loading-spinner" /> Loading repositories…</div> : filteredRepositories.length ? <div className="github-repo-grid">{filteredRepositories.map((repository) => {
               const isSelected = selectedRepository?.owner?.toLowerCase() === repository.owner?.toLowerCase() && selectedRepository?.name?.toLowerCase() === repository.name?.toLowerCase();
@@ -209,15 +204,15 @@ export default function GitHubIntegration() {
             {hasNext && <div className="github-load-more"><button className="secondary-button" type="button" disabled={loadingRepos} onClick={() => loadRepositories({ nextPage: page + 1, append: true })}>{loadingRepos ? 'Loading…' : 'Load more repositories'}</button></div>}
           </section>
           <section className="github-associate-panel panel">
-            <div className="panel-kicker">SAVE REPOSITORY METADATA</div>
-            <h2>Connect Repository</h2>
-            <p>Select a repository above or paste its GitHub URL. We’ll verify access using your connected GitHub account and save its metadata to PostgreSQL.</p>
+            <div className="panel-kicker">STEP 2 · CONFIRM</div>
+            <h2>Connect repository</h2>
+            <p>Confirm the selected repository or paste a GitHub URL. We’ll verify access, save its metadata, and start preparing it for questions.</p>
             <form className="github-associate-form" onSubmit={handleAssociateRepository}>
               <label htmlFor="github-repository-url">GitHub repository URL</label>
               <input id="github-repository-url" type="text" autoComplete="url" spellCheck="false" required placeholder="https://github.com/owner/repository" value={repositoryUrl} onChange={(event) => { setRepositoryUrl(event.target.value); setSelectedRepository(null); setValidationResult(null); setNotice(''); }} />
               {selectedRepository && <div className="github-selection-summary">Selected: <strong>{selectedRepository.owner}/{selectedRepository.name}</strong></div>}
               {!selectedRepository && parsedRepositoryUrl && <div className="github-selection-summary">Repository detected: <strong>{parsedRepositoryUrl.owner}/{parsedRepositoryUrl.repository}</strong></div>}
-              <button className="primary-button" type="submit" disabled={associating || !parsedRepositoryUrl}><Github size={15} />{associating ? 'Validating…' : 'Connect Repository'}</button>
+              <button className="primary-button" type="submit" disabled={associating || !parsedRepositoryUrl}><Github size={15} />{associating ? 'Verifying repository…' : 'Confirm and analyze'}</button>
               {associating && <div className="import-progress" role="status"><span className="loading-spinner" /> Verifying GitHub access and storing repository metadata…</div>}
             </form>
           </section>
@@ -235,8 +230,8 @@ export default function GitHubIntegration() {
             <a href={repositoryMetadata.repository_url} target="_blank" rel="noreferrer">{repositoryMetadata.repository_url} <ExternalLink size={12} /></a>
           </section>}
           {savedRepositories.length > 0 && <section className="github-metadata-card panel">
-            <div className="panel-kicker">SAVED REPOSITORIES</div>
-            <h2>Choose a repository to prepare</h2>
+            <div className="panel-kicker">YOUR REPOSITORIES</div>
+            <h2>Switch repository</h2>
             <div className="github-saved-repositories">{savedRepositories.map((repository) => <article className="github-saved-repository panel" key={repository.id}>
               <div className="github-repo-top"><span className="github-repo-owner">{repository.owner}</span><span className={`visibility-badge visibility-${repository.visibility}`}>{repository.visibility}</span></div>
               <h3>{repository.repository_name}</h3><p>{repository.description || 'No repository description provided.'}</p>
@@ -245,12 +240,12 @@ export default function GitHubIntegration() {
               <button className={repository.id === activeSavedRepositoryId ? 'secondary-button' : 'primary-button'} type="button"
                 aria-pressed={repository.id === activeSavedRepositoryId}
                 onClick={() => { setActiveSavedRepositoryId(repository.id); window.localStorage.setItem('github.activeRepositoryId', String(repository.id)); }}>
-                {repository.id === activeSavedRepositoryId ? 'Selected' : 'Prepare repository'}
+                {repository.id === activeSavedRepositoryId ? 'Selected workspace' : 'Analyze repository'}
               </button>
             </article>)}</div>
           </section>}
-          {activeSavedRepository && <RepositoryProcessingDashboard repository={activeSavedRepository} />}
-        </> : <section className="github-connect-panel panel"><span className="github-connect-icon"><Github size={30} /></span><div className="eyebrow">REPOSITORY ACCESS</div><h2>Connect your GitHub account</h2><p>Authorize the assistant to list and read the repositories available to your GitHub account. GitHub credentials stay on the backend and are never sent to this browser.</p>{connection?.reauthorization_required && <div className="project-alert">Your previous GitHub authorization has expired or been revoked. Reconnect to continue.</div>}<button className="primary-button" type="button" onClick={handleConnect} disabled={connecting}><Github size={16} />{connecting ? 'Redirecting to GitHub…' : 'Connect GitHub'}</button><small>Repository access is limited by the GitHub App permissions and installation.</small></section>}
+          {activeSavedRepository && <RepositoryProcessingDashboard key={activeSavedRepository.id} repository={activeSavedRepository} />}
+        </> : <section className="github-connect-panel panel workspace-connect-panel"><span className="github-connect-icon"><Github size={27} /></span><div className="eyebrow">START WITH GITHUB</div><h2>Connect your GitHub account</h2><p>Authorize access to repositories available to your GitHub account. Your GitHub credentials stay on the backend and are never sent to this browser.</p>{connection?.reauthorization_required && <div className="project-alert">Your previous GitHub authorization has expired or been revoked. Reconnect to continue.</div>}<button className="primary-button" type="button" onClick={handleConnect} disabled={connecting}><Github size={16} />{connecting ? 'Opening GitHub…' : 'Connect GitHub'}</button><small>Access follows the GitHub App permissions and installation.</small></section>}
       </div>
     </WorkspaceShell>
   );

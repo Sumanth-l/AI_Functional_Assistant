@@ -153,3 +153,14 @@ export async function getRepositoryProcessingStatus(repositoryId) {
   const { data } = await api.get(`/repositories/${repositoryId}/processing-status`);
   return data;
 }
+
+export async function downloadRepositoryDocumentation(repositoryId) {
+  const response = await api.get(`/repositories/${repositoryId}/documentation.pdf`, {
+    responseType: 'blob',
+    timeout: 120000,
+    headers: { Accept: 'application/pdf' },
+  });
+  const disposition = response.headers['content-disposition'] || '';
+  const filename = disposition.match(/filename="?([^";]+)"?/i)?.[1] || 'project-documentation.pdf';
+  return { blob: response.data, filename };
+}

@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Circle, LoaderCircle, Search } from 'lucide-react';
-import { getRepositoryProcessingStatus, searchRepositoryKnowledge, startRepositoryProcessing } from '../services/githubService.js';
+import { AlertCircle, CheckCircle2, Circle, FileText, LoaderCircle, MessageCircle, Search } from 'lucide-react';
+import { downloadRepositoryDocumentation, getRepositoryProcessingStatus, searchRepositoryKnowledge, startRepositoryProcessing } from '../services/githubService.js';
 
 const STAGES = [
-  { id: 'metadata', label: 'Validate repository metadata' },
+  { id: 'metadata', label: 'Validate repository and metadata' },
   { id: 'ingestion', label: 'Ingest source files' },
   { id: 'code_analysis', label: 'Analyze code structure' },
   { id: 'functional_analysis', label: 'Analyze application functionality' },
-  { id: 'knowledge_base', label: 'Build local Ollama knowledge index' },
+  { id: 'knowledge_base', label: 'Build knowledge base and embeddings' },
 ];
 
 function stageMetric(stage) {
@@ -44,7 +44,9 @@ export default function RepositoryProcessingDashboard({ repository }) {
   const [question, setQuestion] = useState('');
   const [asking, setAsking] = useState(false);
   const [answerEvidence, setAnswerEvidence] = useState(null);
-  const [ollamaInfo, setOllamaInfo] = useState(null);
+  const [documentationLoading, setDocumentationLoading] = useState(false);
+  const [documentationMessage, setDocumentationMessage] = useState('');
+  const [documentationError, setDocumentationError] = useState('');
   const refreshInFlight = useRef(false);
 
   const refresh = useCallback(async ({ startIfMissing = false } = {}) => {
@@ -53,9 +55,6 @@ export default function RepositoryProcessingDashboard({ repository }) {
     try {
       const response = await getRepositoryProcessingStatus(repository.id);
       setProcessing(response.processing);
-      setOllamaInfo(response.ollama_connection ? { ...response.ollama_connection,
-        embedding_model: response.embedding_model, embedding_dimensions: response.embedding_dimensions,
-        answer_model: response.answer_model } : null);
       setError('');
       if (!response.processing && startIfMissing) {
         const run = await startRepositoryProcessing(repository.id);
@@ -104,6 +103,41 @@ export default function RepositoryProcessingDashboard({ repository }) {
     }
   }
 
+  async function generateDocumentation() {
+    setDocumentationLoading(true);
+    setDocumentationMessage('');
+    setDocumentationError('');
+    try {
+      const { blob, filename } = await downloadRepositoryDocumentation(repository.id);
+      const url = window.URL.createObjectURL(blob);
+      const link = window.document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      window.document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+      setDocumentationMessage('Project documentation downloaded. Generate it again after repository analysis is updated.');
+    } catch (requestError) {
+      let message = requestError.response?.data?.message;
+      if (!message && requestError.response?.data instanceof Blob) {
+        try {
+          const errorBody = JSON.parse(await requestError.response.data.text());
+          message = errorBody.message;
+        } catch {
+          // Keep the friendly fallback if the server returned a non-JSON error.
+        }
+      }
+      message ||= requestError.userMessage;
+      if (!requestError.response && requestError.code !== 'ECONNABORTED') {
+        message = 'The documentation endpoint did not respond. Restart Flask so it loads the new PDF route, then retry.';
+      }
+      setDocumentationError(message || 'Project documentation could not be generated. Please try again.');
+    } finally {
+      setDocumentationLoading(false);
+    }
+  }
+
   const stages = processing?.stages || {};
   const current = STAGES.find((item) => item.id === processing?.current_stage);
 
@@ -116,12 +150,6 @@ export default function RepositoryProcessingDashboard({ repository }) {
     {error && <div className="repository-ingestion-error" role="alert"><AlertCircle size={15} />{error}
       <button type="button" className="text-button" onClick={() => refresh({ startIfMissing: true })}>Retry status check</button>
     </div>}
-    {ollamaInfo && <aside className={`ollama-connection ${ollamaInfo.connected && ollamaInfo.model_available && ollamaInfo.answer_model_available ? 'is-ready' : 'is-unavailable'}`} role="status">
-      <strong>Ollama {ollamaInfo.connected ? 'connected' : 'unavailable'}</strong>
-      <span>Embedding {ollamaInfo.embedding_model} ({ollamaInfo.embedding_dimensions}d) · Answer {ollamaInfo.answer_model}</span>
-      {ollamaInfo.connected && <small>Embedding model {ollamaInfo.model_available ? 'available' : 'missing'} · Answer model {ollamaInfo.answer_model_available ? 'available' : 'missing'}</small>}
-      {ollamaInfo.message && <small>{ollamaInfo.message}</small>}
-    </aside>}
     {loading && !processing ? <div className="project-state"><span className="loading-spinner" /> Loading processing status…</div> : <>
       {processing?.status === 'processing' && <p className="processing-current-stage" aria-live="polite">{current?.label || 'Preparing repository'}…</p>}
       <ol className="repository-processing-stepper">
@@ -146,7 +174,14 @@ export default function RepositoryProcessingDashboard({ repository }) {
         <button className="secondary-button" type="button" disabled={retrying} onClick={retryFailedStage}>{retrying ? 'Retrying…' : 'Retry failed stage'}</button>
       </div>}
       {processing?.status === 'ready' && processing.ready_for_questions && <section className="repository-ask-panel">
-        <div><strong>Ask about this repository</strong><span>Searches completed, commit-scoped source and functional evidence.</span></div>
+        <div className="repository-ready-heading"><span className="repository-ready-mark"><CheckCircle2 size={17} /></span><span><strong>Repository ready</strong><small>{repository.full_name} is prepared. Ask a functional question to get started.</small></span></div>
+        <div className="repository-ready-actions">
+          <button className="primary-button" type="button" onClick={() => window.document.getElementById(`repository-question-${repository.id}`)?.focus()}><MessageCircle size={15} /> Ask AI</button>
+          <button className="secondary-button documentation-button" type="button" onClick={generateDocumentation} disabled={documentationLoading}><FileText size={15} />{documentationLoading ? 'Generating PDF…' : 'Generate Project Documentation'}</button>
+        </div>
+        {documentationMessage && <p className="documentation-feedback documentation-success" role="status">{documentationMessage}</p>}
+        {documentationError && <p className="documentation-feedback documentation-error" role="alert">{documentationError}</p>}
+        <div className="repository-ask-title"><strong>Ask about this repository</strong><span>Answers are grounded in the analyzed repository.</span></div>
         <form onSubmit={askQuestion}>
           <label htmlFor={`repository-question-${repository.id}`}>Your question</label>
           <div><input id={`repository-question-${repository.id}`} value={question} onChange={(event) => setQuestion(event.target.value)} maxLength={2000} placeholder="How does this application handle user sign-in?" />

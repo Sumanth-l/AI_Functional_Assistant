@@ -1,7 +1,6 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
 import RequireAuth, { SessionRestoreFallback } from './components/RequireAuth.jsx';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
-import Dashboard from './pages/Dashboard.jsx';
 import Login from './pages/Login.jsx';
 import Projects from './pages/Projects.jsx';
 import CreateProject from './pages/CreateProject.jsx';
@@ -24,7 +23,7 @@ export default function App() {
         <Route path="/login" element={<GuestOnly><Login /></GuestOnly>} />
         <Route path="/register" element={<GuestOnly><Register /></GuestOnly>} />
         <Route element={<RequireAuth />}>
-          <Route path="/" element={<Dashboard />} />
+          <Route path="/" element={<GitHubIntegration />} />
           <Route path="/projects" element={<Projects />} />
           <Route path="/projects/new" element={<CreateProject />} />
           <Route path="/projects/:projectId" element={<ProjectDetails />} />
