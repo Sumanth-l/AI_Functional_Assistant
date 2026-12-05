@@ -129,6 +129,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .workspace-shell .processing-dashboard-header p { margin: 0; color: #778397; font-size: 11px; }
 .workspace-shell .processing-dashboard-header > code { padding: 5px 7px; border: 1px solid #e8ebf0; border-radius: 5px; color: #7c8797; font-size: 9px; }
 .workspace-shell .processing-current-stage { margin: 17px 0 13px; color: #4e5870; font-size: 11px; font-weight: 650; }
+.workspace-shell .processing-stop-button { width: fit-content; min-height: 34px; color: #8b4b36; border-color: #efd9d1; background: #fff; }
+.workspace-shell .processing-stop-button:hover { border-color: #dcae9f; background: #fff8f5; }
+.workspace-shell .processing-stop-pending { max-width: 780px; margin: 0; padding: 10px 12px; border: 1px solid #eee1c7; border-radius: 8px; background: #fffbf2; color: #806338; font-size: 10px; line-height: 1.5; }
+.workspace-shell .processing-stopped { display: grid; gap: 8px; max-width: 780px; margin: 13px 0 0; padding: 14px; border: 1px solid #e3e7ed; border-radius: 8px; background: #f8fafc; }
+.workspace-shell .processing-stopped > strong { color: #3e4a5e; font-size: 12px; }
+.workspace-shell .processing-stopped > p { margin: 0; color: #69758a; font-size: 10px; line-height: 1.5; }
+.workspace-shell .processing-stopped > button { width: fit-content; margin-top: 3px; }
 .workspace-shell .repository-processing-stepper { max-width: 780px; margin: 17px 0 0; }
 .workspace-shell .repository-processing-step { position: relative; min-height: 59px; padding: 0 0 14px 1px; }
 .workspace-shell .repository-processing-step:not(:last-child)::after { top: 21px; bottom: -4px; left: 8px; background: #e8ebf0; }

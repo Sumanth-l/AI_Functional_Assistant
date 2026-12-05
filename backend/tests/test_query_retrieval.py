@@ -1,6 +1,8 @@
 import hashlib
 from types import SimpleNamespace
 
+from sqlalchemy import text
+
 from app.extensions import db
 from app.models import (FunctionalAnalysis, FunctionalModuleRelationship, KnowledgeBaseBuild,
     RepositoryAnalysis, RepositoryKnowledgeChunk, RepositoryImport, RepositoryModule, User)
@@ -50,6 +52,106 @@ def test_non_auth_intents_expand_without_auth_terms():
     assert any("affected components modules dependencies" in q for q in impact["queries"])
     assert generic["category"] == "database_relationships"
     assert "authentication" not in generic["intents"]
+
+
+def test_module_inventory_question_gets_inventory_intent():
+    result = understand_query("what are the different modules are there in this application")
+    assert result["category"] == "module_inventory"
+    assert "module inventory" in " ".join(result["queries"]).casefold()
+
+
+def test_module_inventory_uses_exact_commit_analysis_and_deduplicates_names(app):
+    from app.models import FunctionalFeature
+    from app.services.module_inventory_service import get_module_inventory, format_module_inventory_answer
+
+    with app.app_context():
+        user = User(full_name="Module Owner", email="module-owner@example.com")
+        user.set_password("Password123!")
+        db.session.add(user)
+        db.session.flush()
+        repository, build = _make_repository(user, "module-inventory")
+        technical = RepositoryAnalysis(repository_import_id=repository.id,
+            project_id=repository.project_id, commit_sha=build.commit_sha,
+            branch_name=build.branch_name, status="completed")
+        db.session.add(technical)
+        db.session.flush()
+        build.technical_analysis_id = technical.id
+        functional = FunctionalAnalysis(repository_import_id=repository.id,
+            project_id=repository.project_id, technical_analysis_id=technical.id,
+            commit_sha=build.commit_sha, branch_name=build.branch_name, status="completed")
+        db.session.add(functional)
+        db.session.flush()
+        build.functional_analysis_id = functional.id
+        auth_backend = RepositoryModule(analysis_id=technical.id,
+            repository_import_id=repository.id, project_id=repository.project_id,
+            commit_sha=build.commit_sha, module_key="backend/src/modules/auth",
+            name="Authentication", evidence_files=["backend/src/modules/auth/auth.controller.ts"])
+        auth_frontend = RepositoryModule(analysis_id=technical.id,
+            repository_import_id=repository.id, project_id=repository.project_id,
+            commit_sha=build.commit_sha, module_key="frontend/src/features/auth",
+            name="authentication", evidence_files=["frontend/src/features/auth/LoginForm.tsx"])
+        chatbot = RepositoryModule(analysis_id=technical.id,
+            repository_import_id=repository.id, project_id=repository.project_id,
+            commit_sha=build.commit_sha, module_key="backend/src/modules/chatbot",
+            name="Chatbot", evidence_files=["backend/src/modules/chatbot/reply.service.ts"])
+        agent_docs = RepositoryModule(analysis_id=technical.id,
+            repository_import_id=repository.id, project_id=repository.project_id,
+            commit_sha=build.commit_sha, module_key=".agents/guide",
+            name="Guide", evidence_files=[".agents/guide/README.md"])
+        migration = RepositoryModule(analysis_id=technical.id,
+            repository_import_id=repository.id, project_id=repository.project_id,
+            commit_sha=build.commit_sha, module_key="prisma/migrations/2026_init",
+            name="2026_init", evidence_files=["prisma/migrations/2026_init/migration.sql"])
+        db.session.add_all([auth_backend, auth_frontend, chatbot, agent_docs, migration])
+        db.session.flush()
+        db.session.add(FunctionalFeature(analysis_id=functional.id,
+            repository_import_id=repository.id, project_id=repository.project_id,
+            commit_sha=build.commit_sha, module_id=auth_backend.id, feature_key="login",
+            name="Login", description="Sign in", evidence_status="confirmed"))
+        # Same repository but a different commit must never leak into this answer.
+        other_commit_module = RepositoryModule(analysis_id=technical.id,
+            repository_import_id=repository.id, project_id=repository.project_id,
+            commit_sha="another-commit", module_key="src/payments", name="Payments",
+            evidence_files=["src/payments/payments.ts"])
+        db.session.add(other_commit_module)
+        db.session.commit()
+
+        inventory = get_module_inventory(repository, build)
+        names = [item["entity_name"] for item in inventory]
+        answer = format_module_inventory_answer(inventory)
+
+        assert names == ["Authentication", "Chatbot"]
+        assert "Login" in answer
+        assert "Guide" not in answer and "2026_init" not in answer and "Payments" not in answer
+        assert all(item["commit_sha"] == build.commit_sha for item in inventory)
+
+
+def test_module_inventory_retrieval_does_not_call_embedding_or_keyword_search(app, monkeypatch):
+    from app.services.hybrid_retrieval_service import search_knowledge_base
+
+    with app.app_context():
+        repository = SimpleNamespace(id=41, project_id=6)
+        build = SimpleNamespace(embedding_model="cloudflare-model", branch_name="main", commit_sha="snapshot")
+        evidence = [{"id": "module-inventory:1", "repository_import_id": 41,
+            "project_id": 6, "branch_name": "main", "commit_sha": "snapshot",
+            "file_path": "src/features/accounts", "chunk_type": "module_inventory",
+            "entity_name": "Accounts", "original_content": "Analyzed application module: Accounts.",
+            "metadata": {"verified_features": ["Register", "Login"]},
+            "evidence_strength": "sufficient", "evidence_gaps": []}]
+        monkeypatch.setattr("app.services.hybrid_retrieval_service.get_module_inventory", lambda *_: evidence)
+        monkeypatch.setattr("app.services.hybrid_retrieval_service.embed_texts",
+            lambda *_a, **_kw: pytest.fail("module inventory should not require embeddings"))
+        monkeypatch.setattr("app.services.hybrid_retrieval_service.keyword_search",
+            lambda *_a, **_kw: pytest.fail("module inventory should use analysis records"))
+
+        result = search_knowledge_base(repository, build,
+            "what are the different modules are there in this application")
+
+        assert result["query_category"] == "module_inventory"
+        assert result["retrieval_mode"] == "analysis_records"
+        assert "**Accounts** — Register, Login" in result["answer"]
+        assert result["results"] == evidence
+        assert result["insufficient_evidence"] is False
 
 
 def test_natural_language_messaging_question_expands_to_code_identifiers():
@@ -314,8 +416,17 @@ def test_hybrid_retrieval_uses_both_sources_and_reports_mode(app, monkeypatch):
                 "original_content": row["chunk"].original_content,
                 "retrieval_relationship": "direct_match", "keyword_score": row.get("keyword_score"),
                 "dense_distance": row.get("dense_distance")} for row in rows[:1]])
+        def generate_after_releasing_read_transaction(_question, _evidence):
+            assert not db.session().in_transaction()
+            return "The system saves and emits the message."
+
         monkeypatch.setattr("app.services.hybrid_retrieval_service.generate_grounded_answer",
-            lambda _q, _e: "The system saves and emits the message.")
+            generate_after_releasing_read_transaction)
+
+        # Simulate the read transaction opened by the search route before
+        # retrieval; it must not remain open while the answer model runs.
+        db.session.execute(text("SELECT 1"))
+        assert db.session().in_transaction()
 
         result = search_knowledge_base(repository, build, "How does sendMessage work?")
 

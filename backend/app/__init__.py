@@ -1,9 +1,11 @@
 import secrets
 import logging
+import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from flask import Flask, jsonify, request
+from flask.logging import default_handler
 from werkzeug.exceptions import HTTPException
 from flask_cors import CORS
 from sqlalchemy.exc import SQLAlchemyError
@@ -46,15 +48,22 @@ def create_app(config_object=Config):
         handler.ai_assistant_log_path = str(log_path)
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         app.logger.addHandler(handler)
-    console_handler = next(
-        (
-            item for item in app.logger.handlers
-            if isinstance(item, logging.StreamHandler) and not isinstance(item, logging.FileHandler)
-        ),
-        None,
-    )
+    # Flask can install a WSGI error-stream handler before this factory runs.
+    # That stream is useful in a WSGI server but may not be the PowerShell
+    # terminal that launched `python run.py`; bind an explicit live stdout.
+    if default_handler in app.logger.handlers:
+        app.logger.removeHandler(default_handler)
+    console_handler = next((item for item in app.logger.handlers
+        if getattr(item, "ai_assistant_console", False)
+        and isinstance(item, logging.StreamHandler)
+        and not isinstance(item, logging.FileHandler)
+        and item.stream is sys.stdout), None)
     if console_handler is None:
-        console_handler = logging.StreamHandler()
+        for old_handler in list(app.logger.handlers):
+            if getattr(old_handler, "ai_assistant_console", False):
+                app.logger.removeHandler(old_handler)
+                old_handler.close()
+        console_handler = logging.StreamHandler(sys.stdout)
         app.logger.addHandler(console_handler)
     console_handler.ai_assistant_console = True
     console_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
@@ -65,7 +74,11 @@ def create_app(config_object=Config):
         werkzeug_logger.addFilter(RedactGitHubOAuthQueryFilter())
     if not any(getattr(item, "ai_assistant_log_path", None) == str(log_path) for item in werkzeug_logger.handlers):
         werkzeug_logger.addHandler(handler)
-    if not any(getattr(item, "ai_assistant_console", False) for item in werkzeug_logger.handlers):
+    for old_handler in list(werkzeug_logger.handlers):
+        if getattr(old_handler, "ai_assistant_console", False) and old_handler is not console_handler:
+            werkzeug_logger.removeHandler(old_handler)
+    if not any(getattr(item, "ai_assistant_console", False) and item.stream is sys.stdout
+            for item in werkzeug_logger.handlers):
         werkzeug_logger.addHandler(console_handler)
     werkzeug_logger.setLevel(logging.INFO)
     # Ephemeral local-only values let a fresh clone start without committing secrets.
@@ -135,4 +148,5 @@ def create_app(config_object=Config):
         app.logger.exception("Unhandled request error: %s", error)
         return jsonify(status="error", message="An unexpected server error occurred."), 500
 
+    app.logger.info("Flask application initialized; console logging is enabled.")
     return app

@@ -52,6 +52,7 @@ export default function GitHubIntegration() {
   const [loadingRepos, setLoadingRepos] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [associating, setAssociating] = useState(false);
+  const [associationStage, setAssociationStage] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -149,12 +150,14 @@ export default function GitHubIntegration() {
     const parsed = parseGitHubRepositoryUrl(repositoryUrl);
     if (!parsed) return setError('Enter a valid GitHub repository URL, such as https://github.com/owner/repository.');
     setAssociating(true);
+    setAssociationStage('Verifying GitHub access and saving repository metadata…');
     try {
       const result = await associateGitHubRepository({
         owner: parsed.owner,
         repository: parsed.repository,
         repository_url: parsed.url,
       });
+      const metadata = result.repository_metadata;
       setSelectedRepository({
         id: result.repository.id,
         owner: result.repository.owner,
@@ -162,15 +165,23 @@ export default function GitHubIntegration() {
         html_url: result.repository.html_url,
       });
       setRepositoryUrl(result.repository.html_url);
-      setValidationResult(result.repository_metadata);
-      setSavedRepositories((current) => [result.repository_metadata, ...current.filter((item) => item.repository_id !== result.repository_metadata.repository_id)]);
-      setActiveSavedRepositoryId(result.repository_metadata.id);
-      window.localStorage.setItem('github.activeRepositoryId', String(result.repository_metadata.id));
-      setNotice(result.message);
+      setValidationResult(metadata);
+      setSavedRepositories((current) => [metadata, ...current.filter((item) => item.repository_id !== metadata.repository_id)]);
+      setActiveSavedRepositoryId(metadata.id);
+      window.localStorage.setItem('github.activeRepositoryId', String(metadata.id));
+      if (result.processing_error) {
+        setNotice(`${result.message} Repository metadata is saved.`);
+        setError(`Repository processing did not start: ${result.processing_error}`);
+      } else if (result.processing?.status === 'failed') {
+        setNotice(`${result.message} The previous run is still failed; use Retry failed stage in the processing dashboard.`);
+      } else {
+        setNotice(`${result.message} Processing ${result.processing?.status === 'ready' ? 'is already complete' : 'has started'} for this repository.`);
+      }
     } catch (requestError) {
       setError(errorMessage(requestError));
     } finally {
       setAssociating(false);
+      setAssociationStage('');
     }
   }
 
@@ -213,7 +224,7 @@ export default function GitHubIntegration() {
               {selectedRepository && <div className="github-selection-summary">Selected: <strong>{selectedRepository.owner}/{selectedRepository.name}</strong></div>}
               {!selectedRepository && parsedRepositoryUrl && <div className="github-selection-summary">Repository detected: <strong>{parsedRepositoryUrl.owner}/{parsedRepositoryUrl.repository}</strong></div>}
               <button className="primary-button" type="submit" disabled={associating || !parsedRepositoryUrl}><Github size={15} />{associating ? 'Verifying repository…' : 'Confirm and analyze'}</button>
-              {associating && <div className="import-progress" role="status"><span className="loading-spinner" /> Verifying GitHub access and storing repository metadata…</div>}
+              {associating && <div className="import-progress" role="status"><span className="loading-spinner" /> {associationStage || 'Connecting repository…'}</div>}
             </form>
           </section>
           {repositoryMetadata && <section className="github-metadata-card panel" aria-live="polite">
@@ -244,7 +255,8 @@ export default function GitHubIntegration() {
               </button>
             </article>)}</div>
           </section>}
-          {activeSavedRepository && <RepositoryProcessingDashboard key={activeSavedRepository.id} repository={activeSavedRepository} />}
+          {activeSavedRepository && <RepositoryProcessingDashboard key={activeSavedRepository.id} repository={activeSavedRepository}
+            onChooseAnother={() => { setActiveSavedRepositoryId(null); window.localStorage.removeItem('github.activeRepositoryId'); }} />}
         </> : <section className="github-connect-panel panel workspace-connect-panel"><span className="github-connect-icon"><Github size={27} /></span><div className="eyebrow">START WITH GITHUB</div><h2>Connect your GitHub account</h2><p>Authorize access to repositories available to your GitHub account. Your GitHub credentials stay on the backend and are never sent to this browser.</p>{connection?.reauthorization_required && <div className="project-alert">Your previous GitHub authorization has expired or been revoked. Reconnect to continue.</div>}<button className="primary-button" type="button" onClick={handleConnect} disabled={connecting}><Github size={16} />{connecting ? 'Opening GitHub…' : 'Connect GitHub'}</button><small>Access follows the GitHub App permissions and installation.</small></section>}
       </div>
     </WorkspaceShell>

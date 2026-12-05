@@ -154,6 +154,11 @@ export async function getRepositoryProcessingStatus(repositoryId) {
   return data;
 }
 
+export async function stopRepositoryProcessing(repositoryId) {
+  const { data } = await api.post(`/repositories/${repositoryId}/processing/cancel`);
+  return data.processing;
+}
+
 export async function downloadRepositoryDocumentation(repositoryId) {
   const response = await api.get(`/repositories/${repositoryId}/documentation.pdf`, {
     responseType: 'blob',

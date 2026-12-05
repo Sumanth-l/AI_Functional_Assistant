@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..extensions import db
 from ..models import CodeEntity, ImportedRepositoryFile, RepositoryAnalysis, RepositoryImport, RepositoryModule
+from .processing_cancellation import ProcessingCancelled, raise_if_processing_cancelled
 
 
 LANGUAGE_PARSERS = {
@@ -369,6 +370,8 @@ def _run_analysis(app, repository_id, commit_sha, user_id):
             CodeEntity.query.filter_by(analysis_id=analysis.id).delete(synchronize_session=False)
             file_results, analyzed, failed = [], 0, 0
             for index, row in enumerate(rows, start=1):
+                if index == 1 or index % 5 == 0:
+                    raise_if_processing_cancelled(repository_id, commit_sha)
                 entities, status, error = _parse_file(row)
                 file_results.append({"file_path": row.path, "language": row.language, "status": status, "error": error})
                 analyzed += status in {"parsed", "fallback"}
@@ -407,6 +410,14 @@ def _run_analysis(app, repository_id, commit_sha, user_id):
             db.session.commit()
             app.logger.info("Repository analysis completed repository_id=%s user_id=%s commit=%s files=%s failed=%s entities=%s modules=%s",
                 repository_id, user_id, commit_sha, analyzed, failed, len(analysis.entities), len(modules))
+        except ProcessingCancelled as error:
+            db.session.rollback()
+            analysis = RepositoryAnalysis.query.filter_by(repository_import_id=repository_id, commit_sha=commit_sha).first()
+            if analysis:
+                analysis.status, analysis.stage = "failed", "stopped_by_user"
+                analysis.error_message = str(error)[:500]
+                db.session.commit()
+            app.logger.info("Repository analysis stopped repository_id=%s commit=%s", repository_id, commit_sha)
         except SQLAlchemyError:
             db.session.rollback()
             app.logger.exception("Repository analysis database failure repository_id=%s", repository_id)

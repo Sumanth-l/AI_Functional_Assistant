@@ -15,6 +15,7 @@ from .feature_analysis_service import analyze_features, _model_definitions
 from .module_relationship_service import analyze_module_relationships
 from .role_analysis_service import analyze_roles
 from .workflow_analysis_service import analyze_workflows
+from .processing_cancellation import ProcessingCancelled, raise_if_processing_cancelled
 
 
 ACTIVE_FUNCTIONAL_STATES = {"queued", "processing"}
@@ -57,18 +58,24 @@ def _run_functional_analysis(app, analysis_id):
 
             _progress(analysis.id, "tracing_roles_and_access", 12)
             role_summary = analyze_roles(files)
+            raise_if_processing_cancelled(repository.id, analysis.commit_sha)
             _progress(analysis.id, "extracting_business_rules", 26)
             rules = analyze_business_rules(files, modules)
+            raise_if_processing_cancelled(repository.id, analysis.commit_sha)
             _progress(analysis.id, "mapping_features_and_models", 43)
             features, endpoints = analyze_features(files, modules, entities, rules)
+            raise_if_processing_cancelled(repository.id, analysis.commit_sha)
             _progress(analysis.id, "linking_modules_and_apis", 60)
             relationships = analyze_module_relationships(files, modules, endpoints)
+            raise_if_processing_cancelled(repository.id, analysis.commit_sha)
             _progress(analysis.id, "tracing_user_workflows", 74)
             workflows = analyze_workflows(files, modules, endpoints, features)
+            raise_if_processing_cancelled(repository.id, analysis.commit_sha)
             _progress(analysis.id, "building_application_overview", 87)
             models = _model_definitions(files)
             overview = analyze_application_overview(repository, files, modules, features, relationships,
                 technical.technologies or [], models, role_summary)
+            raise_if_processing_cancelled(repository.id, analysis.commit_sha)
 
             warnings = []
             for item in technical.file_results or []:
@@ -133,6 +140,14 @@ def _run_functional_analysis(app, analysis_id):
             app.logger.info("Functional analysis completed repository_id=%s commit=%s version=%s files=%s features=%s rules=%s roles=%s workflows=%s",
                 repository.id, analysis.commit_sha, analysis.version, len(files), len(features), len(rules),
                 len(role_summary["roles"]), len(workflows))
+        except ProcessingCancelled as error:
+            db.session.rollback()
+            analysis = db.session.get(FunctionalAnalysis, analysis_id)
+            if analysis:
+                analysis.status, analysis.stage = "failed", "stopped_by_user"
+                analysis.error_message = str(error)[:500]
+                db.session.commit()
+            app.logger.info("Functional analysis stopped analysis_id=%s", analysis_id)
         except (ValueError, SQLAlchemyError) as error:
             db.session.rollback()
             analysis = db.session.get(FunctionalAnalysis, analysis_id)

@@ -105,6 +105,51 @@ def test_repository_listing_is_authenticated_and_does_not_expose_credentials(cli
     assert "secret-token" not in response.get_data(as_text=True)
 
 
+def test_external_public_repository_association_starts_commit_processing(client, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.models import RepositoryImport
+    from app.routes import github_routes
+
+    user, headers = user_and_headers(client, "external-public@example.com")
+    db.session.add(GitHubConnection(
+        user_id=user.id,
+        github_user_id=456,
+        github_login="signed-in-user",
+        encrypted_access_token=encrypt_token("test-user-token"),
+    ))
+    db.session.commit()
+
+    requested_repositories = []
+    processing_starts = []
+
+    def validate(_client, owner, name):
+        requested_repositories.append((owner, name))
+        return {"id": 991122, "owner": owner, "name": name, "full_name": f"{owner}/{name}",
+            "html_url": f"https://github.com/{owner}/{name}", "description": "Public sample",
+            "default_branch": "main", "latest_commit_sha": "public-commit", "visibility": "public"}
+
+    def start_processing(_app, repository, user_id):
+        processing_starts.append((repository.id, user_id, repository.latest_commit_sha))
+        return SimpleNamespace(status="queued", to_dict=lambda: {
+            "repository_id": repository.id, "commit_sha": repository.latest_commit_sha, "status": "queued"})
+
+    monkeypatch.setattr(github_routes, "validate_repository_access", validate)
+    monkeypatch.setattr(github_routes, "create_or_resume_processing", start_processing)
+
+    response = client.post("/api/github/repositories/associate", headers=headers, json={
+        "owner": "external-org", "repository": "public-project",
+        "repository_url": "https://github.com/external-org/public-project",
+    })
+
+    assert response.status_code == 200
+    assert requested_repositories == [("external-org", "public-project")]
+    assert response.json["repository"]["visibility"] == "public"
+    assert response.json["processing"]["status"] == "queued"
+    repository = RepositoryImport.query.filter_by(github_repository_id=991122).one()
+    assert processing_starts == [(repository.id, user.id, "public-commit")]
+
+
 def test_legacy_import_endpoint_is_disabled_and_never_downloads_source(client):
     admin, admin_headers = user_and_headers(client)
     response = client.post(

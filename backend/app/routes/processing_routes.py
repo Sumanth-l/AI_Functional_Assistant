@@ -5,6 +5,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from ..extensions import db
 from ..models import RepositoryProcessingRun
 from ..services.repository_processing_service import create_or_resume_processing, processing_run_for_repository
+from ..services.processing_cancellation import CANCEL_REQUESTED_MESSAGE
 from ..services.embedding_service import ollama_connection_status
 from .github_routes import _actor, _repository_for_actor
 
@@ -54,6 +55,35 @@ def start_processing(repository_id):
         return jsonify(status="error", message=str(exc)), 409
     except SQLAlchemyError as exc:
         current_app.logger.exception("Could not start repository processing repository_id=%s", repository_id)
+        return _database_error_response(exc)
+
+
+@processing_blueprint.post("/<int:repository_id>/processing/cancel")
+@jwt_required()
+def cancel_processing(repository_id):
+    actor, repository, error = _owned_repository(repository_id, admin=True)
+    if error:
+        return error
+    try:
+        run = RepositoryProcessingRun.query.filter_by(repository_import_id=repository.id).filter(
+            RepositoryProcessingRun.status.in_(["queued", "processing"])
+        ).order_by(RepositoryProcessingRun.updated_at.desc()).with_for_update().first()
+        if not run:
+            return jsonify(status="error", message="There is no active processing run to stop."), 409
+        if not (run.error_message or "").startswith(CANCEL_REQUESTED_MESSAGE):
+            run.error_message = CANCEL_REQUESTED_MESSAGE
+            stages = dict(run.stages_json or {})
+            current = dict(stages.get(run.current_stage) or {})
+            current["message"] = "Stopping this stage safely…"
+            stages[run.current_stage] = current
+            run.stages_json = stages
+            db.session.commit()
+            current_app.logger.info("Repository processing stop requested repository_id=%s run_id=%s stage=%s user_id=%s",
+                repository.id, run.id, run.current_stage, actor.id)
+        return jsonify(status="success", message="Stop requested. The current stage will stop at its next safe checkpoint.",
+            processing=run.to_dict()), 202
+    except SQLAlchemyError as exc:
+        current_app.logger.exception("Could not stop repository processing repository_id=%s", repository_id)
         return _database_error_response(exc)
 
 

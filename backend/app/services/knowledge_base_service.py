@@ -15,6 +15,7 @@ from .chunking_service import build_chunk_candidates
 from .embedding_service import (ModelProviderError, embed_texts, embedding_batch_ranges,
                                 estimate_embedding_tokens, embedding_is_configured,
                                 embedding_worker_lease_seconds, ollama_connection_status)
+from .processing_cancellation import ProcessingCancelled, raise_if_processing_cancelled
 
 
 ACTIVE_BUILD_STATES = {"queued", "processing"}
@@ -84,6 +85,7 @@ def _run_build(app, build_id):
             repository = db.session.get(RepositoryImport, build.repository_import_id) if build else None
             if not build or not repository:
                 return
+            raise_if_processing_cancelled(repository.id, build.commit_sha)
             technical = db.session.get(RepositoryAnalysis, build.technical_analysis_id) if build.technical_analysis_id else None
             if not technical or technical.status != "completed" or technical.commit_sha != build.commit_sha:
                 raise ValueError("Complete technical analysis for this exact ingested commit before building the knowledge base.")
@@ -103,6 +105,7 @@ def _run_build(app, build_id):
             max_tokens=min(current_app.config["RAG_MAX_CHUNK_TOKENS"],
                 max(100, int(current_app.config.get("RAG_EMBEDDING_MAX_INPUT_TOKENS", 1800)) - 200)),
                 overlap_tokens=current_app.config["RAG_CHUNK_OVERLAP_TOKENS"])
+            raise_if_processing_cancelled(repository.id, build.commit_sha)
             app.logger.info("Knowledge-base chunking completed build_id=%s repository_id=%s files=%s entities=%s chunks=%s elapsed_seconds=%.2f",
                 build.id, repository.id, len(files), len(entities), len(candidates["chunks"]), time.monotonic() - build_started)
             _set_progress(build.id, "saving_hierarchical_chunks", 20)
@@ -220,6 +223,7 @@ def _run_build(app, build_id):
                 return
             completed_this_build = completed_before
             for start_index, end_index in batch_ranges:
+                raise_if_processing_cancelled(repository.id, build.commit_sha)
                 batch = missing_rows[start_index:end_index]
                 batch_ids = [row.id for row in batch]
                 try:
@@ -243,6 +247,7 @@ def _run_build(app, build_id):
 
                     vectors = embed_texts([row.search_text for row in batch], input_type="document",
                                           on_retry=report_retry)
+                    raise_if_processing_cancelled(repository.id, build.commit_sha)
                     if len(vectors) != len(batch):
                         raise ModelProviderError(
                             "The embedding provider returned a different number of vectors than requested.",
@@ -283,6 +288,20 @@ def _run_build(app, build_id):
             build.worker_token = build.worker_lease_expires_at = None
             db.session.commit()
             app.logger.info("Knowledge base build completed repository_id=%s commit=%s chunks=%s embedded=%s failed=%s", repository.id, build.commit_sha, len(current_entries), build.embeddings_generated, build.failed_chunks)
+        except ProcessingCancelled as exc:
+            db.session.rollback()
+            build = db.session.get(KnowledgeBaseBuild, build_id)
+            if build:
+                RepositoryKnowledgeChunk.query.filter_by(build_id=build.id, embedding_status="processing").update(
+                    {"embedding_status": "pending"}, synchronize_session=False)
+                build.status, build.stage = "paused", "stopped_by_user"
+                build.error_message = str(exc)[:500]
+                build.failed_chunks = RepositoryKnowledgeChunk.query.filter_by(build_id=build.id,
+                    embedding_status="failed").count()
+                build.completed_at = datetime.now(timezone.utc)
+                build.worker_token = build.worker_lease_expires_at = None
+                db.session.commit()
+            app.logger.info("Knowledge-base build stopped build_id=%s", build_id)
         except (ValueError, SQLAlchemyError) as exc:
             db.session.rollback()
             build = db.session.get(KnowledgeBaseBuild, build_id)

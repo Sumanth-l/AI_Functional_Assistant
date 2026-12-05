@@ -141,3 +141,68 @@ def deduplicate_document_candidates(candidates):
             document_representatives.append(chunk)
         output.append(candidate)
     return output
+
+
+def _candidate_module(candidate):
+    chunk = candidate.get("chunk")
+    module_id = getattr(chunk, "module_id", None)
+    if module_id is not None:
+        return str(module_id)
+    path = (getattr(chunk, "file_path", None) or "").replace("\\", "/").strip("/")
+    return path.split("/", 1)[0].casefold() if path else "unknown"
+
+
+def _embedding_similarity(left, right):
+    a = getattr(left.get("chunk"), "embedding", None)
+    b = getattr(right.get("chunk"), "embedding", None)
+    if not a or not b or len(a) != len(b):
+        return None
+    dot = sum(float(x) * float(y) for x, y in zip(a, b))
+    norm_a = sum(float(x) ** 2 for x in a) ** 0.5
+    norm_b = sum(float(y) ** 2 for y in b) ** 0.5
+    return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
+
+
+def select_diverse_candidates(candidates, *, max_count, max_per_file=2, max_per_module=2,
+                              min_modules=3, mmr_penalty=0.35):
+    """Select broad-query evidence with per-file/module caps and MMR diversity."""
+    if not candidates or max_count <= 0:
+        return []
+    remaining = list(candidates)
+    selected, file_counts, module_counts = [], {}, {}
+    desired_modules = min(max(1, int(min_modules)), len({_candidate_module(item) for item in remaining}))
+
+    def eligible(item):
+        chunk = item["chunk"]
+        path = getattr(chunk, "file_path", None) or f"{getattr(chunk, 'chunk_type', '')}:{getattr(chunk, 'entity_name', '')}"
+        module = _candidate_module(item)
+        return file_counts.get(path, 0) < max(1, int(max_per_file)) and module_counts.get(module, 0) < max(1, int(max_per_module))
+
+    while remaining and len(selected) < max_count:
+        eligible_rows = [item for item in remaining if eligible(item)]
+        if not eligible_rows:
+            break
+        need_new_module = len(module_counts) < desired_modules
+        if need_new_module:
+            novel = [item for item in eligible_rows if _candidate_module(item) not in module_counts]
+            if novel:
+                eligible_rows = novel
+
+        def mmr(item):
+            relevance = 1.0 / (1 + remaining.index(item))
+            similarities = [_embedding_similarity(item, previous) for previous in selected]
+            similarities = [value for value in similarities if value is not None]
+            max_similarity = max(similarities, default=0.0)
+            # When vectors are unavailable in tests/fallback mode, duplicate documents
+            # have already been removed and relevance ordering remains the tie-breaker.
+            return relevance - float(mmr_penalty) * max_similarity
+
+        chosen = max(eligible_rows, key=mmr)
+        remaining.remove(chosen)
+        selected.append(chosen)
+        chunk = chosen["chunk"]
+        path = getattr(chunk, "file_path", None) or f"{getattr(chunk, 'chunk_type', '')}:{getattr(chunk, 'entity_name', '')}"
+        file_counts[path] = file_counts.get(path, 0) + 1
+        module = _candidate_module(chosen)
+        module_counts[module] = module_counts.get(module, 0) + 1
+    return selected

@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from ..extensions import db
 from ..models import GitHubConnection, ImportedRepositoryFile, RepositoryImport
 from .github_service import GitHubClient, GitHubServiceError
+from .processing_cancellation import ProcessingCancelled, raise_if_processing_cancelled
 
 
 SOURCE_LANGUAGES = {
@@ -151,6 +152,8 @@ def _run_ingestion(app, repository_id, user_id):
             repository = db.session.get(RepositoryImport, repository_id)
             if repository is None:
                 return
+            raise_if_processing_cancelled(repository_id,
+                repository.last_imported_commit_sha or repository.latest_commit_sha)
             previously_imported_commit = repository.last_imported_commit_sha
             previously_imported_at = repository.last_imported_at
             connection = GitHubConnection.query.filter_by(user_id=user_id, status="connected").first()
@@ -198,7 +201,9 @@ def _run_ingestion(app, repository_id, user_id):
             candidates = []
             skipped = 0
             max_file_bytes = current_app.config["GITHUB_MAX_SOURCE_FILE_BYTES"]
-            for entry in blob_entries:
+            for tree_index, entry in enumerate(blob_entries, start=1):
+                if tree_index == 1 or tree_index % 250 == 0:
+                    raise_if_processing_cancelled(repository_id, commit_sha)
                 details = _path_details(entry.get("path"))
                 if details is None:
                     skipped += 1
@@ -242,11 +247,14 @@ def _run_ingestion(app, repository_id, user_id):
             max_total_bytes = current_app.config["GITHUB_MAX_IMPORT_BYTES"]
 
             for index, (entry, details) in enumerate(candidates, start=1):
+                if index == 1 or index % 5 == 0:
+                    raise_if_processing_cancelled(repository_id, commit_sha)
                 blob_sha = entry["sha"]
                 file_row = existing_by_path.get(details["path"])
                 if file_row is None or file_row.github_blob_sha != blob_sha:
                     raw_content = client.blob(repository.github_owner, repository.repository_name, blob_sha)
                     downloaded += 1
+                    raise_if_processing_cancelled(repository_id, commit_sha)
                 else:
                     raw_content = file_row.content.encode("utf-8")
 
@@ -280,6 +288,7 @@ def _run_ingestion(app, repository_id, user_id):
                     db.session.commit()
 
             repository = db.session.get(RepositoryImport, repository_id)
+            raise_if_processing_cancelled(repository_id, commit_sha)
             repository.ingestion_status = "saving"
             repository.ingestion_stage = "saving_source_files"
             repository.ingestion_progress = 92
@@ -296,7 +305,9 @@ def _run_ingestion(app, repository_id, user_id):
             if stored_paths:
                 stale_query = stale_query.filter(ImportedRepositoryFile.path.notin_(stored_paths))
             stale_rows = stale_query.all()
-            for stale in stale_rows:
+            for stale_index, stale in enumerate(stale_rows, start=1):
+                if stale_index == 1 or stale_index % 20 == 0:
+                    raise_if_processing_cancelled(repository_id, commit_sha)
                 db.session.delete(stale)
             repository = db.session.get(RepositoryImport, repository_id)
             repository.last_imported_commit_sha = commit_sha
@@ -312,6 +323,15 @@ def _run_ingestion(app, repository_id, user_id):
                 repository_id, user_id, branch_name, commit_sha, repository.file_count, downloaded,
                 repository.files_skipped, stored_bytes,
             )
+        except ProcessingCancelled as error:
+            db.session.rollback()
+            repository = db.session.get(RepositoryImport, repository_id)
+            if repository:
+                repository.ingestion_status = "failed"
+                repository.ingestion_stage = "failed"
+                repository.error_message = str(error)[:500]
+                db.session.commit()
+            app.logger.info("Repository ingestion stopped repository_import_id=%s user_id=%s", repository_id, user_id)
         except GitHubServiceError as error:
             db.session.rollback()
             repository = db.session.get(RepositoryImport, repository_id)

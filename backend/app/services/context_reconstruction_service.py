@@ -90,7 +90,8 @@ def _fit_content(content, budget):
     return value[:best].rstrip()
 
 
-def reconstruct_context(build, ranked, *, max_chunks, max_tokens, question="", intents=None, query_variants=None):
+def reconstruct_context(build, ranked, *, max_chunks, max_tokens, question="", intents=None, query_variants=None,
+                        broad_scope=False):
     """Select direct and explicitly related chunks without crossing build scope.
 
     Direct evidence is preferred, with a configurable portion reserved for
@@ -104,7 +105,7 @@ def reconstruct_context(build, ranked, *, max_chunks, max_tokens, question="", i
     max_tokens = int(max_tokens)
     effective_query = " ".join([question or ""] + list(query_variants or []))
     query_terms = [term for term in lexical_terms(effective_query) if term not in _BROAD_CONTEXT_TERMS]
-    direct_limit = max(1, min(max_chunks, int(current_app.config.get(
+    direct_limit = max_chunks if broad_scope else max(1, min(max_chunks, int(current_app.config.get(
         "RAG_CONTEXT_DIRECT_CHUNK_COUNT", max_chunks - min(4, max_chunks - 1)))))
     seen = set()
     result = []
@@ -138,6 +139,12 @@ def reconstruct_context(build, ranked, *, max_chunks, max_tokens, question="", i
             "rrf_score": hit.get("rrf_score"), "reranker_score": hit.get("reranker_score")})
         if len(result) >= max_chunks or used_tokens >= max_tokens:
             return result
+
+    # Broad questions already receive structured summaries and diversified
+    # direct evidence. Expanding siblings/parents here would let one popular
+    # feature dominate the rest of the application context.
+    if broad_scope:
+        return result
 
     scoped_hits = [hit for hit in ranked if _in_build_scope(hit.get("chunk"), build)]
     source_hits = scoped_hits[:direct_limit]

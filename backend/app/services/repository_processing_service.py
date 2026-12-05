@@ -17,6 +17,8 @@ from .knowledge_base_service import latest_build, start_knowledge_build
 from .repository_analysis_service import start_repository_analysis
 from .repository_ingestion_service import start_repository_ingestion
 from .vector_search_service import database_vector_dimensions
+from .processing_cancellation import (CANCELLED_MESSAGE, CANCEL_REQUESTED_MESSAGE,
+    ProcessingCancelled, raise_if_processing_cancelled)
 
 
 STAGES = ("metadata", "ingestion", "code_analysis", "functional_analysis", "knowledge_base")
@@ -333,8 +335,10 @@ def _run_pipeline(app, run_id, token):
             repository = db.session.get(RepositoryImport, run.repository_import_id)
             if not repository:
                 raise ProcessingStageError("metadata", "The connected repository no longer exists.")
+            raise_if_processing_cancelled(repository.id, run.commit_sha)
             run.started_at = run.started_at or datetime.now(timezone.utc)
-            run.error_message = None
+            if not (run.error_message or "").startswith("Processing stop requested by user."):
+                run.error_message = None
             db.session.commit()
 
             if not repository.github_repository_id or not repository.repository_url or not repository.selected_branch:
@@ -343,6 +347,7 @@ def _run_pipeline(app, run_id, token):
                    message="Repository metadata is validated and saved.")
 
             _run_ingestion(app, run, token)
+            raise_if_processing_cancelled(repository.id, run.commit_sha)
             repository = db.session.get(RepositoryImport, run.repository_import_id)
             if not repository.last_imported_commit_sha:
                 raise ProcessingStageError("ingestion", "Ingestion completed without a source commit SHA.")
@@ -352,8 +357,11 @@ def _run_pipeline(app, run_id, token):
                 db.session.commit()
 
             _run_code_analysis(app, run, token)
+            raise_if_processing_cancelled(repository.id, run.commit_sha)
             _run_functional_analysis(app, run, token)
+            raise_if_processing_cancelled(repository.id, run.commit_sha)
             build = _run_knowledge_build(app, run, token)
+            raise_if_processing_cancelled(repository.id, run.commit_sha)
             run = db.session.get(RepositoryProcessingRun, run_id)
             run.status, run.current_stage, run.failure_stage = "ready", "knowledge_base", None
             run.error_message = None
@@ -366,17 +374,38 @@ def _run_pipeline(app, run_id, token):
             run.stages_json = stages
             db.session.commit()
             app.logger.info("Repository processing ready repository_id=%s commit=%s", repository.id, run.commit_sha)
+        except ProcessingCancelled as exc:
+            db.session.rollback()
+            run = db.session.get(RepositoryProcessingRun, run_id)
+            if run:
+                stage = run.current_stage
+                stages = dict(run.stages_json or _empty_stages())
+                current = dict(stages.get(stage) or {})
+                current.update({"status": "failed", "error_message": str(exc), "message": "Stopped by user."})
+                stages[stage] = current
+                run.stages_json = stages
+                run.status, run.failure_stage, run.current_stage = "failed", stage, stage
+                run.error_message = str(exc)[:500]
+                run.worker_token, run.worker_lease_expires_at = None, None
+                run.completed_at = datetime.now(timezone.utc)
+                db.session.commit()
+            app.logger.info("Repository processing stopped repository_id=%s run_id=%s stage=%s",
+                run.repository_import_id if run else None, run_id, run.current_stage if run else "unknown")
         except ProcessingStageError as exc:
             db.session.rollback()
             run = db.session.get(RepositoryProcessingRun, run_id)
             if run:
+                stopped = (run.error_message or "").startswith(CANCEL_REQUESTED_MESSAGE)
+                error_message = CANCELLED_MESSAGE if stopped else str(exc)
                 stages = dict(run.stages_json or _empty_stages())
                 current = dict(stages.get(exc.stage) or {})
-                current.update({"status": "failed", "error_message": str(exc), "progress": current.get("progress", 0)})
+                current.update({"status": "failed", "error_message": error_message,
+                    "message": "Stopped by user." if stopped else current.get("message"),
+                    "progress": current.get("progress", 0)})
                 stages[exc.stage] = current
                 run.stages_json = stages
                 run.status, run.failure_stage, run.current_stage = "failed", exc.stage, exc.stage
-                run.error_message = str(exc)[:500]
+                run.error_message = error_message[:500]
                 run.worker_token, run.worker_lease_expires_at = None, None
                 db.session.commit()
             app.logger.warning("Repository processing failed repository_id=%s stage=%s error_type=%s",

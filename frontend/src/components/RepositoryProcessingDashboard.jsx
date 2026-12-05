@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Circle, FileText, LoaderCircle, MessageCircle, Search } from 'lucide-react';
-import { downloadRepositoryDocumentation, getRepositoryProcessingStatus, searchRepositoryKnowledge, startRepositoryProcessing } from '../services/githubService.js';
+import { AlertCircle, CheckCircle2, Circle, FileText, LoaderCircle, MessageCircle, Search, StopCircle } from 'lucide-react';
+import { downloadRepositoryDocumentation, getRepositoryProcessingStatus, searchRepositoryKnowledge, startRepositoryProcessing, stopRepositoryProcessing } from '../services/githubService.js';
 
 const STAGES = [
   { id: 'metadata', label: 'Validate repository and metadata' },
@@ -36,11 +36,12 @@ function StageIcon({ status }) {
   return <Circle size={17} className="processing-icon-waiting" />;
 }
 
-export default function RepositoryProcessingDashboard({ repository }) {
+export default function RepositoryProcessingDashboard({ repository, onChooseAnother }) {
   const [processing, setProcessing] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [retrying, setRetrying] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [question, setQuestion] = useState('');
   const [asking, setAsking] = useState(false);
   const [answerEvidence, setAnswerEvidence] = useState(null);
@@ -85,6 +86,18 @@ export default function RepositoryProcessingDashboard({ repository }) {
       setError(requestError.userMessage || requestError.response?.data?.message || 'The failed stage could not be retried.');
     } finally {
       setRetrying(false);
+    }
+  }
+
+  async function stopProcessing() {
+    setStopping(true);
+    setError('');
+    try {
+      setProcessing(await stopRepositoryProcessing(repository.id));
+    } catch (requestError) {
+      setError(requestError.response?.data?.message || requestError.userMessage || 'Processing could not be stopped.');
+    } finally {
+      setStopping(false);
     }
   }
 
@@ -151,15 +164,20 @@ export default function RepositoryProcessingDashboard({ repository }) {
       <button type="button" className="text-button" onClick={() => refresh({ startIfMissing: true })}>Retry status check</button>
     </div>}
     {loading && !processing ? <div className="project-state"><span className="loading-spinner" /> Loading processing status…</div> : <>
-      {processing?.status === 'processing' && <p className="processing-current-stage" aria-live="polite">{current?.label || 'Preparing repository'}…</p>}
+      {processing?.status === 'processing' && <p className="processing-current-stage" aria-live="polite">{processing.cancellation_requested ? 'Stopping safely…' : `${current?.label || 'Preparing repository'}…`}</p>}
+      {['queued', 'processing'].includes(processing?.status) && !processing?.cancellation_requested && <button className="secondary-button processing-stop-button" type="button" disabled={stopping} onClick={stopProcessing}>
+        <StopCircle size={15} />{stopping ? 'Requesting stop…' : 'Stop processing'}
+      </button>}
+      {processing?.cancellation_requested && <p className="processing-stop-pending" role="status">Stop requested. The active stage will finish its current safe operation, preserve completed work, then stop.</p>}
       <ol className="repository-processing-stepper">
         {STAGES.map((item) => {
           const stage = stages[item.id] || { status: item.id === 'metadata' && processing ? 'completed' : 'waiting' };
+          const stageStopped = processing?.stopped_by_user && item.id === processing.failure_stage;
           const metric = stageMetric(stage);
           return <li className={`repository-processing-step status-${stage.status}`} key={item.id}>
             <StageIcon status={stage.status} />
             <div className="repository-processing-step-copy">
-              <div><strong>{item.label}</strong><span>{stage.status === 'in_progress' ? 'In progress' : stage.status === 'completed' ? 'Completed' : stage.status === 'failed' ? 'Failed' : 'Waiting'}</span></div>
+              <div><strong>{item.label}</strong><span>{stageStopped ? 'Stopped' : stage.status === 'in_progress' ? 'In progress' : stage.status === 'completed' ? 'Completed' : stage.status === 'failed' ? 'Failed' : 'Waiting'}</span></div>
               {stage.status === 'in_progress' && stage.progress != null && <progress max="100" value={stage.progress} aria-label={`${item.label} progress`} />}
               {stage.status === 'in_progress' && stage.message && <p className="knowledge-provider-note">{stage.message}</p>}
               {metric && <small>{metric}</small>}
@@ -168,7 +186,12 @@ export default function RepositoryProcessingDashboard({ repository }) {
           </li>;
         })}
       </ol>
-      {processing?.status === 'failed' && <div className="processing-failure" role="alert">
+      {processing?.stopped_by_user && <div className="processing-stopped" role="status">
+        <strong>Processing stopped</strong>
+        <p>Completed stages and saved files were preserved. You can choose another repository now.</p>
+        <button className="primary-button" type="button" onClick={onChooseAnother}>Choose another repository</button>
+      </div>}
+      {processing?.status === 'failed' && !processing?.stopped_by_user && <div className="processing-failure" role="alert">
         <strong>{STAGES.find((stage) => stage.id === processing.failure_stage)?.label || 'Processing failed'}</strong>
         <p>{processing.error_message || stages[processing.failure_stage]?.error_message || 'This stage failed.'}</p>
         <button className="secondary-button" type="button" disabled={retrying} onClick={retryFailedStage}>{retrying ? 'Retrying…' : 'Retry failed stage'}</button>

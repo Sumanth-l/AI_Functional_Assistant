@@ -37,6 +37,8 @@ class RepositoryProcessingRun(db.Model):
     repository = db.relationship("RepositoryImport")
 
     def to_dict(self):
+        stop_requested_message = "Processing stop requested by user."
+        stopped_message = "Processing was stopped by the user. Completed work was preserved."
         return {
             "id": self.id,
             "repository_id": self.repository_import_id,
@@ -52,4 +54,7 @@ class RepositoryProcessingRun(db.Model):
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
             "ready_for_questions": self.status == "ready",
+            "cancellation_requested": bool(self.status in {"queued", "processing"}
+                and (self.error_message or "").startswith(stop_requested_message)),
+            "stopped_by_user": self.status == "failed" and self.error_message == stopped_message,
         }

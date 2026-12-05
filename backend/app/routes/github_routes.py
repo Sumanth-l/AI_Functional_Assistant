@@ -26,6 +26,7 @@ from ..services.repository_ingestion_service import (
     start_repository_ingestion,
 )
 from ..services.repository_analysis_service import ACTIVE_ANALYSIS_STATES, analysis_snapshot, start_repository_analysis
+from ..services.repository_processing_service import create_or_resume_processing
 
 github_blueprint = Blueprint("github", __name__)
 GITHUB_REPOSITORY_PART = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
@@ -342,6 +343,25 @@ def associate_github_repository():
         if project:
             project.repository_url = repository["html_url"]
         db.session.commit()
+        processing = None
+        processing_error = None
+        try:
+            processing = create_or_resume_processing(
+                current_app._get_current_object(), existing, actor.id)
+        except ValueError as error:
+            db.session.rollback()
+            processing_error = str(error)
+            current_app.logger.warning(
+                "GitHub repository connected but processing could not start repository_id=%s reason=%s",
+                existing.id, processing_error,
+            )
+        except SQLAlchemyError as error:
+            db.session.rollback()
+            processing_error = "Repository metadata was saved, but repository processing could not be started."
+            current_app.logger.exception(
+                "GitHub repository connected but processing run could not be created repository_id=%s",
+                existing.id,
+            )
         current_app.logger.info(
             "GitHub repository metadata saved app_user_id=%s project_id=%s repository=%s/%s",
             actor.id, project.id if project else None, repository["owner"], repository["name"],
@@ -353,6 +373,10 @@ def associate_github_repository():
             else f"{repository['owner']}/{repository['name']} validated and connected{project_message}."
         )
         result = {"status": "success", "repository": repository, "repository_metadata": existing.to_summary(), "message": message}
+        if processing is not None:
+            result["processing"] = processing.to_dict()
+        if processing_error:
+            result["processing_error"] = processing_error
         if project:
             result["project"] = {"id": project.id, "name": project.name, "repository_url": project.repository_url}
         return jsonify(result), 200
